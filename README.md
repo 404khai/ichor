@@ -122,10 +122,10 @@ the arena, which is why the minimap-free layout has three lanes.
 
 | Measure | Value |
 |---|---|
-| Wasm module | **225 136 bytes** (220 KiB), zero imports |
+| Wasm module | **225 027 bytes** (220 KiB), zero imports |
 | Simulation speed, native | ~300 000–370 000 ticks/s (2.7–3.3 µs/tick) |
-| Simulation speed, Wasm (V8) | ~200 000 ticks/s (5 µs/tick) |
-| One rendered frame (480×270 RGBA, software rasteriser) | 4.4–6.6 ms |
+| Simulation speed, Wasm (V8) | ~178 000 ticks/s (5.6 µs/tick) |
+| One rendered frame (480×270 RGBA, software rasteriser) | 4.3–6.6 ms |
 | Frame budget at 60 Hz | 16.7 ms — the sim costs ~0.3 ms per second of gameplay, the rest is pixels |
 | Replay, 1 200 ticks | 20 KB (4 bytes/tick + a checkpoint every 16 ticks) |
 | In-game proof | press **V**: re-simulates the match so far in ~3 ms per 300 ticks and reports the checkpoint verdict |
