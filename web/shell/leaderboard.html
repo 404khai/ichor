@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ichor — leaderboard</title>
+<style>
+  :root { color-scheme: dark; --ink: #dbe6ff; --dim: #7f8db3; --line: #1d2740; --glow: #5fd8ff }
+  * { box-sizing: border-box }
+  body {
+    margin: 0; min-height: 100vh; display: flex; justify-content: center;
+    background: radial-gradient(circle at 50% 0%, #101a30 0%, #05070f 65%);
+    color: var(--ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .shell { width: min(96vw, 900px); display: grid; gap: 14px; padding: 28px 0 48px }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+  .brand { font-size: 15px; letter-spacing: 0.32em; text-transform: uppercase }
+  .brand b { color: var(--glow); font-weight: 600 }
+  .meta { color: var(--dim); font-size: 11px; text-align: right }
+  .lede { color: var(--dim); font-size: 12px; max-width: 62ch; margin: 0 }
+  .lede b { color: var(--ink); font-weight: 600 }
+  table { width: 100%; border-collapse: collapse; font-size: 12px }
+  thead th {
+    text-align: left; font-weight: 500; color: var(--dim); font-size: 10px; letter-spacing: 0.16em;
+    text-transform: uppercase; border-bottom: 1px solid var(--line); padding: 6px 8px;
+  }
+  tbody td { padding: 7px 8px; border-bottom: 1px solid #121a2c; vertical-align: baseline }
+  tbody tr.solo td.rank { color: #7f8db3 }
+  td.rank { color: var(--glow); width: 34px; font-variant-numeric: tabular-nums }
+  td.score { font-size: 15px; font-variant-numeric: tabular-nums }
+  td.num { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap }
+  td.name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  td.hash code { color: #9fb2d8; font-size: 11px }
+  .chip {
+    display: inline-block; border: 1px solid #2a3752; border-radius: 999px; padding: 0 7px;
+    font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: #b9c6e6;
+  }
+  .chip.verified { border-color: #2a6a4f; color: #a9f6cf }
+  .chip.corrected { border-color: #7a612a; color: #ffe1a8 }
+  a { color: #8fb8ff; text-decoration: none }
+  a:hover { text-decoration: underline }
+  .empty { color: var(--dim); font-size: 12px; padding: 18px 8px; border: 1px dashed var(--line); border-radius: 8px; text-align: center }
+  .foot { display: flex; justify-content: space-between; gap: 12px; color: var(--dim); font-size: 11px; flex-wrap: wrap }
+  #error { color: #ff9d9d; white-space: pre-wrap; font-size: 12px }
+</style>
+<div class="shell">
+  <div class="top">
+    <div class="brand"><b>Ichor</b> · leaderboard</div>
+    <div class="meta" id="meta">reading the board…</div>
+  </div>
+  <p class="lede">
+    Every entry below was re-simulated by the relay from its own input tape before it was stored.
+    The score in a row is <b>the server's</b>, not the one the player claimed; when the two disagreed
+    the claim is kept beside it, because a wrong claim is evidence too.
+  </p>
+  <div id="board"></div>
+  <div class="foot">
+    <div id="stamp">—</div>
+    <div><a href="index.html">play</a> · <a href="replay.html">replay viewer</a> · <a href="#" id="reload">refresh</a></div>
+  </div>
+  <div id="error" hidden></div>
+</div>
+<script type="module">
+const boardEl = document.getElementById('board')
+const metaEl = document.getElementById('meta')
+const stampEl = document.getElementById('stamp')
+const errorEl = document.getElementById('error')
+
+const short = (hex) => (hex && hex.length > 16 ? `${hex.slice(0, 16)}…` : hex ?? '—')
+
+function row(entry, i) {
+  const mode = entry.mode === 'duel' ? 'duel' : 'solo'
+  const verdict = entry.verdict === 'corrected'
+    ? `<span class="chip corrected" title="the submitted claim disagreed with the simulation">corrected</span>`
+    : `<span class="chip verified" title="claim and simulation agreed">verified</span>`
+  const claim = entry.discrepancy
+    ? `<span title="what the client claimed">claimed ${entry.claimed_score}</span>`
+    : ''
+  return `<tr class="${mode}">
+    <td class="rank">${i + 1}</td>
+    <td class="score">${entry.score}</td>
+    <td class="name">${escapeHtml(entry.name)}${claim ? ` <span class="num">${claim}</span>` : ''}</td>
+    <td>${mode}</td>
+    <td class="num">${Number(entry.ticks).toLocaleString('en-US')}</td>
+    <td>${verdict}</td>
+    <td class="hash"><code>${short(entry.hash)}</code></td>
+    <td class="num"><a href="replay.html?replay=${encodeURIComponent(`/replay/${entry.id}`)}" target="_blank" rel="noopener">watch</a></td>
+  </tr>`
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+}
+
+async function load() {
+  errorEl.hidden = true
+  try {
+    const response = await fetch('/leaderboard?limit=25', { cache: 'no-store' })
+    if (!response.ok) throw new Error(`the relay answered ${response.status}`)
+    const board = await response.json()
+    const entries = board.entries ?? []
+    if (entries.length === 0) {
+      boardEl.innerHTML = '<div class="empty">no verified runs yet — finish a match and upload it</div>'
+      metaEl.textContent = '0 entries'
+      stampEl.textContent = board.verifier ?? '—'
+      return
+    }
+    boardEl.innerHTML = `<table>
+      <thead><tr>
+        <th>#</th><th>kills</th><th>player</th><th>mode</th><th>ticks</th><th>verdict</th><th>final checkpoint</th><th></th>
+      </tr></thead>
+      <tbody>${entries.map(row).join('')}</tbody>
+    </table>`
+    metaEl.textContent = `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'} · ranked by the server's score`
+    stampEl.textContent = `${board.verifier ?? 'ichor-verify'} · read ${new Date().toLocaleTimeString()}`
+  } catch (err) {
+    errorEl.hidden = false
+    errorEl.textContent = `could not read the board: ${err.message}`
+  }
+}
+
+document.getElementById('reload').addEventListener('click', (ev) => { ev.preventDefault(); load() })
+load()
+</script>
+</html>

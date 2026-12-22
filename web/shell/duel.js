@@ -13,6 +13,7 @@ import {
   loadIchor, packInput, dirFromAxes, WEAPONS, TEAM_NAMES, TEAM_CSS,
   FB_W, FB_H, TICK_HZ, INPUT_DELAY, NET_INTERVAL_MS, Relay, roomSeed, hashBytes, freshRoom,
 } from './ichor.js'
+import { createProofPanel, PROOF_CSS, MATCH_TICKS } from './proof.js'
 
 const HASH_EVERY = 24
 
@@ -46,11 +47,33 @@ export async function startDuel(ichor, ui) {
     peerCheckpoint: 0,
     desync: null,
     frozen: false,
+    matchOver: false,
     history: new Map(),
     outbox: null,
     lastPublish: -1,
     roundTrip: 0,
   }
+
+  const css = document.createElement('style')
+  css.textContent = PROOF_CSS
+  document.head.appendChild(css)
+
+  // The end of a duel: both tapes go to the relay, which re-simulates the whole match from them.
+  // Neither peer's word counts, only that both tapes meet the same checkpoints it derives.
+  const proof = createProofPanel(document.querySelector('.stage'), async (name) => {
+    const bytes = ichor.duelEnvelope()
+    if (!bytes) throw new Error('no match to upload yet')
+    const hudNow = ichor.duelHud()
+    const mine = hudNow.scores[peer]
+    const response = await fetch(`/submit?name=${encodeURIComponent(name)}&score=${mine}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+    const answer = await response.json().catch(() => ({ verdict: 'refused', reason: `the relay answered ${response.status}` }))
+    if (!response.ok) throw new Error(`${answer.verdict ?? 'refused'} · ${answer.reason ?? response.status}`)
+    return answer
+  })
 
   ui.meta.textContent = `room ${room} · peer ${peer + 1}/2 · seed ${seed} · ${TICK_HZ} Hz sim`
   ui.banner.hidden = true
@@ -191,7 +214,7 @@ export async function startDuel(ichor, ui) {
     accumulator += dt
     const stepSeconds = 1 / TICK_HZ
     let guard = 0
-    while (accumulator >= stepSeconds && guard < 4) {
+    while (accumulator >= stepSeconds && guard < 4 && !state.matchOver) {
       step()
       accumulator -= stepSeconds
       guard += 1
@@ -215,6 +238,17 @@ export async function startDuel(ichor, ui) {
     ui.chipDash.classList.toggle('cool', me.dash > 0)
     ui.chipShield.classList.toggle('cool', me.shield <= 0)
     ui.chipShield.classList.toggle('on', me.shield > 0)
+    if (!state.matchOver && hud.tick >= MATCH_TICKS) {
+      state.matchOver = true
+      state.frozen = true
+      state.outbox = null
+      proof.show({
+        mode: `duel · room ${room}`,
+        ticks: hud.tick,
+        scores: hud.scores,
+        label: `you ${hud.scores[peer]} : ${hud.scores[1 - peer]} peer`,
+      })
+    }
     const peerName = TEAM_NAMES[1 - peer] ?? 'PEER'
     ui.hash.textContent = `tick ${hud.tick} · ${peerName} ${Math.max(0, them.hp)} hp · ` +
       `lag ${hud.local - hud.remote > 0 ? hud.local - hud.remote : 0} · rtt ${state.roundTrip} ms · ` +

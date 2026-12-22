@@ -140,6 +140,20 @@ class Ichor {
     }
   }
 
+  /// The duel as a verifiable envelope: both tapes plus the checkpoints this client recorded.
+  duelEnvelope() {
+    const len = this.e.ic_duel_envelope_len(this.duelHandle) >>> 0
+    if (!len) return null
+    const ptr = this._alloc(len)
+    try {
+      const n = this.e.ic_duel_envelope(this.duelHandle, ptr, len) >>> 0
+      if (!n) return null
+      return new Uint8Array(this.memory.buffer.slice(ptr, ptr + n))
+    } finally {
+      this.e.blood_free(ptr, len)
+    }
+  }
+
   /// Re-simulates this session's own replay and returns the verifier's verdict.
   verifyCurrent() {
     const bytes = this.replayBytes()

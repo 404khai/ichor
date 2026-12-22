@@ -1,0 +1,301 @@
+/// The leaderboard's storage: one append-only journal plus one file per proof.
+///
+/// ```text
+/// <data>/entries.log      one JSON entry per line, appended and synced on every submission
+/// <data>/replay/<id>.env  the envelope exactly as submitted, so a sceptic can re-verify it
+/// ```
+///
+/// Nothing reaches `insert` except a verdict this process computed by re-simulating the tape in
+/// that envelope, so the board cannot hold a score no tape supports. The journal is plain text on
+/// purpose: a reader with `tail` and a link can audit the whole board without the relay.
+///
+/// (`pkg/kv` and `pkg/bsqlite` exist in the Blood fork and would both work here; neither ships
+/// with `std`, so depending on one would mean `git clone && blood load .` no longer builds the
+/// relay on its own. A demo board does not need an LSM to be durable.)
+namespace ichor.relay.store
+
+pub struct Store {
+    dir: str
+    next: u64
+    entries: Vec<Entry>
+}
+
+/// One row of the board, as the relay serves it.
+pub struct Entry {
+    pub id: u64
+    pub name: str
+    pub score: i32
+    pub ticks: u64
+    pub seed: u64
+    pub duel: bool
+    pub hash_hex: str
+    pub verdict: str
+    pub discrepancy: bool
+    pub claimed_score: i32
+}
+
+fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b
+}
+
+fn try_text(move v: Vec<u8>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move v)
+    return b.to_str_ascii() ?? ""
+}
+
+pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let replay_dir: str = dir.clone()
+    replay_dir.push("/replay")
+    let _ = try std.sys.Fs.make_dir_all(replay_dir)
+    let journal: str = dir.clone()
+    journal.push("/entries.log")
+    let entries: Vec<Entry> = []
+    let next: u64 = 1u64
+    match (try std.sys.Fs.read(journal.clone())) {
+        .Ok(raw) => {
+            let text: str = try_text(move raw)
+            for line in text.lines() {
+                if line.len() > 8u64 && line.byte(0u64) == 123u8 {
+                    let e: Entry = entry_from(line)
+                    if e.id >= next { next = e.id + 1u64 }
+                    entries.push(e)
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    Store { dir: dir.clone(), next: next, entries: entries }
+}
+
+fn Store.replay_path(s: Store, id: u64) -> str {
+    let p: str = s.dir.clone()
+    p.push("/replay/")
+    std.text.push_u64(mut p, id)
+    p.push(".env")
+    p
+}
+
+/// Files a verified run and returns the entry as served. The caller has already re-simulated the
+/// envelope; this function only writes the answer down.
+pub fn Store.insert(mut s: Store, name: str, v: ichor.verify.Verdict, envelope: [u8], seed: u64, duel: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let id: u64 = s.next
+    s.next = id + 1u64
+    std.sys.Fs.write(s.replay_path(id), vec_of(envelope))?
+    let entry: Entry = Entry {
+        id: id
+        name: name.clone()
+        score: ichor.verify.Verdict.score(v, 0u64)
+        ticks: ichor.verify.Verdict.ticks(v)
+        seed: seed
+        duel: duel
+        hash_hex: ichor.verify.Verdict.final_hex(v)
+        verdict: ichor.verify.Verdict.kind_name(v).clone()
+        discrepancy: ichor.verify.Verdict.discrepancy(v)
+        claimed_score: ichor.verify.Verdict.claimed_scores(v)[0u64]
+    }
+    let line: str = json_of(entry)
+    line.push("\n")
+    let journal: str = s.dir.clone()
+    journal.push("/entries.log")
+    let fd: std.os.Fd = std.sys.Fs.open(journal, std.sys.OpenHow.Append)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd, bytes_of(line).view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) ?? ()
+    s.entries.push(entry)
+}
+
+fn vec_of(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    v.push_bytes(b)
+    v
+}
+
+/// The board, best score first, at most `limit` rows. Ties keep submission order.
+pub fn Store.board(s: Store, limit: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(limit)
+    let used: Vec<u8> = Vec.with_capacity<u8>(s.entries.len())
+    let i: u64 = 0u64
+    while i < s.entries.len() {
+        used.push(0u8)
+        i += 1u64
+    }
+    while out.len() < limit && out.len() < s.entries.len() {
+        let best: u64 = 0xffff_ffff_ffff_ffffu64
+        let best_score: i32 = 0i32
+        let k: u64 = 0u64
+        while k < s.entries.len() {
+            if used[k] == 0u8 {
+                let worse: bool = best == 0xffff_ffff_ffff_ffffu64 || s.entries[k].score > best_score
+                if worse {
+                    best = k
+                    best_score = s.entries[k].score
+                }
+            }
+            k += 1u64
+        }
+        if best == 0xffff_ffff_ffff_ffffu64 { break }
+        used[best] = 1u8
+        out.push(s.entries[best].clone())
+    }
+    out
+}
+
+pub fn Store.count(s: Store) -> u64 {
+    s.entries.len()
+}
+
+/// Reads a stored envelope into `out`; false when the id is unknown.
+pub fn Store.replay(s: Store, id: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(s.replay_path(id))) {
+        .Ok(raw) => {
+            out.push_bytes(raw.view_of())
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// JSON for one entry: what a reader needs, and the link that proves it.
+pub fn json_of(e: Entry) -> str {
+    let s: str = "{\"id\":"
+    std.text.push_u64(mut s, e.id)
+    s.push(",\"name\":\"")
+    s.push(json_escape(e.name))
+    s.push("\",\"score\":")
+    push_i32(mut s, e.score)
+    s.push(",\"claimed_score\":")
+    push_i32(mut s, e.claimed_score)
+    s.push(",\"ticks\":")
+    std.text.push_u64(mut s, e.ticks)
+    s.push(",\"seed\":")
+    std.text.push_u64(mut s, e.seed)
+    s.push(",\"mode\":")
+    s.push(if e.duel { "\"duel\"" } else { "\"solo\"" })
+    s.push(",\"verdict\":\"")
+    s.push(e.verdict)
+    s.push("\",\"discrepancy\":")
+    s.push(if e.discrepancy { "true" } else { "false" })
+    s.push(",\"hash\":\"")
+    s.push(e.hash_hex)
+    s.push("\",\"replay\":\"/replay/")
+    std.text.push_u64(mut s, e.id)
+    s.push("\"}")
+    s
+}
+
+/// The board as one JSON document.
+pub fn json_board(list: Vec<Entry>) -> str {
+    let s: str = "{\"verifier\":\"ichor-verify-v1\",\"entries\":["
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(json_of(list[i]))
+        i += 1u64
+    }
+    s.push("]}")
+    s
+}
+
+pub fn push_i32(mut s: str, v: i32) {
+    if v < 0 {
+        s.push("-")
+        std.text.push_u64(mut s, (0i32 - v).to_u64())
+    } else {
+        std.text.push_u64(mut s, v.to_u64())
+    }
+}
+
+/// JSON string escaping for the characters a name can hold; everything else passes through.
+pub fn json_escape(raw: str) -> str {
+    let out: str = ""
+    for c in raw.chars() {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c < 32u32 { out.push(" ") }
+        else if c < 128u32 { out.push_byte(c.to_u8()) }
+        else { out.push("?") }
+    }
+    out
+}
+
+/// Reads a journal line back. The relay writes this shape and only this shape; a strict reader
+/// that can never invent a value the writer did not store is enough.
+pub fn entry_from(text: str) -> Entry {
+    Entry {
+        id: field_u64(text, "\"id\":", 0u64)
+        name: field_str(text, "\"name\":\"")
+        score: field_i32(text, "\"score\":", 0i32)
+        ticks: field_u64(text, "\"ticks\":", 0u64)
+        seed: field_u64(text, "\"seed\":", 0u64)
+        duel: field_str(text, "\"mode\":\"") == "duel"
+        hash_hex: field_str(text, "\"hash\":\"")
+        verdict: field_str(text, "\"verdict\":\"")
+        discrepancy: field_bool(text, "\"discrepancy\":")
+        claimed_score: field_i32(text, "\"claimed_score\":", 0i32)
+    }
+}
+
+fn after(text: str, marker: str) -> u64 {
+    let hit: Option<u64> = try { Option.Some(text.find(marker)?) } catch { std.NotFound { .. } => Option.None }
+    match hit {
+        .Some(at) => at + marker.len(),
+        .None => text.len(),
+    }
+}
+
+fn field_bool(text: str, marker: str) -> bool {
+    let at: u64 = after(text, marker)
+    if at + 4u64 > text.len() { return false }
+    text.byte(at) == 116u8 && text.byte(at + 1u64) == 114u8 && text.byte(at + 2u64) == 117u8 && text.byte(at + 3u64) == 101u8
+}
+
+fn field_u64(text: str, marker: str, fallback: u64) -> u64 {
+    let at: u64 = after(text, marker)
+    if at >= text.len() { return fallback }
+    let v: u64 = 0u64
+    let seen: bool = false
+    let i: u64 = at
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        seen = true
+        i += 1u64
+    }
+    if seen { v } else { fallback }
+}
+
+fn field_i32(text: str, marker: str, fallback: i32) -> i32 {
+    let at: u64 = after(text, marker)
+    if at >= text.len() { return fallback }
+    let negative: bool = text.byte(at) == 45u8
+    let v: u64 = field_u64(text[at..text.len()].clone(), "", 0u64)
+    if negative { (0i32 - v.to_i32()) } else { v.to_i32() }
+}
+
+fn field_str(text: str, marker: str) -> str {
+    let at: u64 = after(text, marker)
+    if at >= text.len() { return "" }
+    let i: u64 = at
+    let out: str = ""
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 34u8 { break }
+        if c == 92u8 && i + 1u64 < text.len() {
+            let n: u8 = text.byte(i + 1u64)
+            if n == 34u8 || n == 92u8 {
+                out.push_byte(n)
+                i += 2u64
+                continue
+            }
+        }
+        if c < 128u8 { out.push_byte(c) } else { out.push("?") }
+        i += 1u64
+    }
+    out
+}

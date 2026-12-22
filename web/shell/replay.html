@@ -36,6 +36,7 @@
   .verdict { border: 1px solid #24365a; border-radius: 8px; padding: 10px 12px; font-size: 12px; background: #080f1d; white-space: pre-wrap }
   .verdict.ok { border-color: #2a6a4f; color: #a9f6cf }
   .verdict.bad { border-color: #7a2f42; color: #ffb3c0 }
+  .verdict.warn { border-color: #7a612a; color: #ffe1a8 }
   .foot { color: var(--dim); font-size: 11px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap }
   a { color: #8fb8ff; text-decoration: none }
   kbd { border: 1px solid #2a3752; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: #0c1424; font: inherit; font-size: 11px }
@@ -199,10 +200,60 @@ window.addEventListener('keydown', (ev) => {
   if (ev.key === 'Home') { pendingSeek = 0; scrub.value = '0'; updateTickLabel() }
 })
 
-boot().catch((err) => {
-  errorEl.hidden = false
-  errorEl.textContent = `replay viewer failed: ${err.message}`
-  console.error(err)
-})
+// A leaderboard row links here with `?replay=/replay/<id>`: fetch the stored blob and verify it on
+// arrival, so a sceptic watches the same bytes the relay accepted rather than an artefact.
+/// A duel is submitted as an envelope rather than a replay file: two tapes and the checkpoints
+/// both peers recorded, which only the relay's simulator can play back. So the viewer asks the
+/// relay to re-simulate it and prints the answer instead of pretending to replay it.
+const isEnvelope = (bytes) =>
+  bytes.length > 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'ICHOR-EN'
+
+async function showEnvelopeVerdict(bytes) {
+  const response = await fetch('/verify', { method: 'POST', body: bytes })
+  const verdict = await response.json()
+  const kind = String(verdict.verdict ?? 'refused')
+  const line = kind === 'verified' || kind === 'corrected'
+    ? `${kind} by the server · tick ${Number(verdict.ticks).toLocaleString('en-US')} · hash ${verdict.final_checkpoint}`
+    : `refused · ${verdict.reason ?? 'the relay would not accept this envelope'}`
+  verdictEl.hidden = false
+  verdictEl.className = `verdict ${kind === 'verified' ? 'ok' : kind === 'corrected' ? 'warn' : 'bad'}`
+  verdictEl.textContent = `${line}\nduel envelope: ${verdict.scores?.join(' : ') ?? ''} kills across two tapes, ${bytes.length} bytes`
+  for (const el of [document.getElementById('play'), document.getElementById('scrub'), document.getElementById('pick')]) {
+    el.disabled = true
+  }
+  dropEl.classList.add('hidden')
+}
+
+const linked = new URLSearchParams(location.search).get('replay')
+if (linked) {
+  boot()
+    .catch((err) => {
+      errorEl.hidden = false
+      errorEl.textContent = `replay viewer failed: ${err.message}`
+      console.error(err)
+    })
+    .finally(async () => {
+      try {
+        const response = await fetch(linked, { cache: 'no-store' })
+        if (!response.ok) throw new Error(`the relay answered ${response.status}`)
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        document.getElementById('meta').textContent = `from the relay · ${bytes.length} bytes`
+        if (isEnvelope(bytes)) {
+          await showEnvelopeVerdict(bytes)
+        } else {
+          openBytes(bytes)
+        }
+      } catch (err) {
+        errorEl.hidden = false
+        errorEl.textContent = `could not load ${linked}: ${err.message}`
+      }
+    })
+} else {
+  boot().catch((err) => {
+    errorEl.hidden = false
+    errorEl.textContent = `replay viewer failed: ${err.message}`
+    console.error(err)
+  })
+}
 </script>
 </html>

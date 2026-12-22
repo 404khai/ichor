@@ -38,6 +38,7 @@ pub const CT_JS: str = "text/javascript; charset=utf-8"
 pub const CT_WASM: str = "application/wasm"
 pub const CT_TEXT: str = "text/plain; charset=utf-8"
 pub const CT_BIN: str = "application/octet-stream"
+pub const CT_JSON: str = "application/json"
 
 const CRLF: [u8; 2] = [13u8, 10u8]
 const HEAD_END: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
@@ -140,6 +141,8 @@ pub struct Assets {
     replay: std.bytes.Bytes
     js: std.bytes.Bytes
     duel: std.bytes.Bytes
+    board: std.bytes.Bytes
+    proof: std.bytes.Bytes
     wasm: std.bytes.Bytes
 }
 
@@ -148,8 +151,10 @@ pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoEr
     let replay: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "replay.html"))?)
     let js: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.js"))?)
     let duel: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "duel.js"))?)
+    let board: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "leaderboard.html"))?)
+    let proof: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "proof.js"))?)
     let wasm: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.wasm"))?)
-    Assets { index: index, replay: replay, js: js, duel: duel, wasm: wasm }
+    Assets { index: index, replay: replay, js: js, duel: duel, board: board, proof: proof, wasm: wasm }
 }
 
 // ---- parsing ---------------------------------------------------------------------------
@@ -199,7 +204,7 @@ fn locate_lower(hay: [u8], needle: str) -> u64 {
     hay.len()
 }
 
-priv fn text_of(slice: [u8]) -> str {
+pub fn text_of(slice: [u8]) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len() + 1u64)
     b.push_bytes(slice)
     return b.to_str_ascii() ?? ""
@@ -265,6 +270,134 @@ fn valid_room(name: str) -> bool {
     true
 }
 
+fn parse_u64(raw: str) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 48u8 || c > 57u8 { return v }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v
+}
+
+/// The verifier's answer, as JSON. `first_bad_tick` is null unless a checkpoint disagreed.
+fn verdict_json(v: ichor.verify.Verdict) -> str {
+    let s: str = "{\"verdict\":\""
+    s.push(ichor.verify.Verdict.kind_name(v))
+    s.push("\",\"ok\":")
+    s.push(if ichor.verify.Verdict.ok(v) { "true" } else { "false" })
+    s.push(",\"ticks\":")
+    std.text.push_u64(mut s, ichor.verify.Verdict.ticks(v))
+    s.push(",\"score\":")
+    ichor.relay.store.push_i32(mut s, ichor.verify.Verdict.score(v, 0u64))
+    s.push(",\"scores\":[")
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if i > 0u64 { s.push(",") }
+        ichor.relay.store.push_i32(mut s, ichor.verify.Verdict.score(v, i))
+        i += 1u64
+    }
+    s.push("],\"winner\":")
+    let w: u32 = ichor.verify.Verdict.winner(v)
+    if w == 0xffff_ffffu32 {
+        s.push("null")
+    } else {
+        std.text.push_u64(mut s, w.to_u64())
+    }
+    s.push(",\"final_checkpoint\":\"")
+    s.push(ichor.verify.Verdict.final_hex(v))
+    s.push("\",\"claimed\":{\"score\":")
+    ichor.relay.store.push_i32(mut s, ichor.verify.Verdict.claimed_scores(v)[0u64])
+    s.push(",\"final_checkpoint\":\"")
+    s.push(ichor.verify.Verdict.claimed_final_hex(v))
+    s.push("\"},\"discrepancy\":")
+    s.push(if ichor.verify.Verdict.discrepancy(v) { "true" } else { "false" })
+    s.push(",\"first_bad_tick\":")
+    let bad: u64 = ichor.verify.Verdict.first_bad_tick(v)
+    if bad == 0xffff_ffff_ffff_ffffu64 {
+        s.push("null")
+    } else {
+        std.text.push_u64(mut s, bad)
+    }
+    s.push(",\"reason\":\"")
+    s.push(ichor.relay.store.json_escape(ichor.verify.Verdict.reason(v)))
+    s.push("\"}")
+    s
+}
+
+/// `/submit`: verify first, store only what the tape says. A claim that disagrees is corrected and
+/// kept with `discrepancy: true`; a tape that disagrees with its own record is refused (it is
+/// evidence of editing, not a bad claim) and nothing is stored.
+fn submit(mut store: ichor.relay.store.Store, query: str, body: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    if body.len() < ichor.envelope.HEADER_BYTES {
+        reply_text(mut out, "400 Bad Request", CT_JSON, "{\"verdict\":\"refused\",\"reason\":\"body is not an envelope\"}")
+        return
+    }
+    let name: str = query_text(query, "name")
+    let claimed: i32 = query_u64(query, "score").to_i32()
+    let verdict: ichor.verify.Verdict = ichor.verify.check_any(body, claimed)
+    let kind: u32 = ichor.verify.Verdict.kind_of(verdict)
+    if kind == ichor.verify.REFUSED || kind == ichor.verify.DIVERGED {
+        let s: str = verdict_json(verdict)
+        reply(mut out, "422 Unprocessable Content", CT_JSON, bytes_of(s).view_of())
+        return
+    }
+    let (seed, duel): (u64, bool) = describe(body)
+    match (try ichor.relay.store.Store.insert(mut store, name, verdict, body, seed, duel)) {
+        .Ok(_) => {},
+        .Err(_) => {
+            reply_text(mut out, "500 Internal Server Error", CT_JSON, "{\"verdict\":\"error\",\"reason\":\"could not store the entry\"}")
+            return
+        },
+    }
+    let saved: ichor.relay.store.Entry = ichor.relay.store.Entry {
+        id: store.count()
+        name: name
+        score: ichor.verify.Verdict.score(verdict, 0u64)
+        ticks: ichor.verify.Verdict.ticks(verdict)
+        seed: seed
+        duel: duel
+        hash_hex: ichor.verify.Verdict.final_hex(verdict)
+        verdict: ichor.verify.Verdict.kind_name(verdict).clone()
+        discrepancy: ichor.verify.Verdict.discrepancy(verdict)
+        claimed_score: ichor.verify.Verdict.claimed_scores(verdict)[0u64]
+    }
+    let s: str = verdict_json(verdict)
+    let entry: str = ichor.relay.store.json_of(saved)
+    let both: str = "{\"entry\":"
+    both.push(entry)
+    both.push(",\"verification\":")
+    both.push(s)
+    both.push("}")
+    reply(mut out, "200 OK", CT_JSON, bytes_of(both).view_of())
+}
+
+/// Seed and mode of whatever was submitted, from the blob itself rather than from the client.
+fn describe(body: [u8]) -> (u64, bool) {
+    if ichor.envelope.is_envelope(body) {
+        let parsed = try { ichor.envelope.parse(body)? }
+        return match parsed {
+            .Ok(env) => (env.seed, env.kind == ichor.envelope.KIND_DUEL),
+            .Err(_) => (0u64, false),
+        }
+    }
+    match (try ichor.replay.seed_of(body)) {
+        .Ok(seed) => (seed, false),
+        .Err(_) => (0u64, false),
+    }
+}
+
+fn query_text(query: str, name: str) -> str {
+    for part in query.split("&") {
+        if part.len() > name.len() && part[0u64..name.len()] == name && part.byte(name.len()) == 61u8 {
+            return part[name.len() + 1u64..].clone()
+        }
+    }
+    "anonymous".clone()
+}
+
 // ---- responses -------------------------------------------------------------------------
 
 fn push_head(mut out: std.bytes.Bytes, status: str, content_type: str, len: u64) {
@@ -290,7 +423,8 @@ priv fn reply_text(mut out: std.bytes.Bytes, status: str, content_type: str, bod
 // ---- routing ---------------------------------------------------------------------------
 
 /// Handles one request and appends the whole response (head and body) to `out`.
-pub fn handle(mut r: Relay, method: str, path: str, query: str, body: [u8], mut out: std.bytes.Bytes, assets: Assets) {
+pub fn handle(mut r: Relay, mut store: ichor.relay.store.Store, method: str, path: str, query: str,
+              body: [u8], mut out: std.bytes.Bytes, assets: Assets) needs { std.sys.Fs } {
     if path == "/healthz" {
         reply_text(mut out, "200 OK", CT_TEXT, "ok")
         return
@@ -311,8 +445,44 @@ pub fn handle(mut r: Relay, method: str, path: str, query: str, body: [u8], mut 
         reply(mut out, "200 OK", CT_JS, assets.duel.view_of())
         return
     }
+    if path == "/proof.js" {
+        reply(mut out, "200 OK", CT_JS, assets.proof.view_of())
+        return
+    }
     if path == "/ichor.wasm" {
         reply(mut out, "200 OK", CT_WASM, assets.wasm.view_of())
+        return
+    }
+    if path == "/leaderboard.html" {
+        reply(mut out, "200 OK", CT_HTML, assets.board.view_of())
+        return
+    }
+    if method == "POST" && path == "/verify" {
+        let verdict: ichor.verify.Verdict = ichor.verify.check_any(body, query_u64(query, "score").to_i32())
+        let s: str = verdict_json(verdict)
+        reply(mut out, "200 OK", CT_JSON, bytes_of(s).view_of())
+        return
+    }
+    if method == "POST" && path == "/submit" {
+        submit(mut store, query, body, mut out)
+        return
+    }
+    if method == "GET" && path == "/leaderboard" {
+        let limit: u64 = query_u64(query, "limit")
+        let n: u64 = if limit == 0u64 || limit > 100u64 { 20u64 } else { limit }
+        let list: Vec<ichor.relay.store.Entry> = ichor.relay.store.Store.board(store, n)
+        let s: str = ichor.relay.store.json_board(list)
+        reply(mut out, "200 OK", CT_JSON, bytes_of(s).view_of())
+        return
+    }
+    if method == "GET" && path.starts_with("/replay/") {
+        let id: u64 = parse_u64(path[8u64..].clone())
+        let blob: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_576u64)
+        if ichor.relay.store.Store.replay(store, id, mut blob) {
+            reply(mut out, "200 OK", CT_BIN, blob.view_of())
+        } else {
+            reply_text(mut out, "404 Not Found", CT_TEXT, "no such replay")
+        }
         return
     }
     if !path.starts_with("/api/") {
@@ -448,7 +618,7 @@ fn send_patiently(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Ne
 }
 
 /// Serves one connection: reads its head and body, answers once, and closes.
-fn serve_one(mut r: Relay, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, std.sys.Clock } {
+fn serve_one(mut r: Relay, mut store: ichor.relay.store.Store, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_BODY)
     let head_end: u64 = MAX_HEAD
     while head_end == MAX_HEAD {
@@ -483,15 +653,15 @@ fn serve_one(mut r: Relay, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, s
     let body: [u8] = rx.view_of()[body_start..body_start + body_len]
     let (method, path, query) = head_line(hb.view_of())
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_BODY * 2u64)
-    handle(mut r, method, path, query, body, mut out, assets)
+    handle(mut r, mut store, method, path, query, body, mut out, assets)
     // The peer may already be gone; a lost answer is the client's cue to retry.
     let _ = send_patiently(fd, out)
 }
 
 /// Serves `listener` until `stop` is raised. Connections are answered on this thread: a room has
 /// two peers polling a few times a second, so a queue would only add latency.
-pub fn serve(move listener: std.os.Fd, assets: Assets, stop: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+pub fn serve(move listener: std.os.Fd, assets: Assets, mut store: ichor.relay.store.Store, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
 {
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -510,7 +680,7 @@ pub fn serve(move listener: std.os.Fd, assets: Assets, stop: std.sync.Atomic<boo
         // One peer's mishap is not the room's: answer what can be answered and keep serving.
         // A peer that vanishes mid-request is a peer's problem, not the room's: the answer to
         // whatever it managed to send is simply lost, and the next peer is served.
-        serve_one(mut relay, peer, assets)
+        serve_one(mut relay, mut store, peer, assets)
         std.sys.Net.close_quiet(move peer)
     }
 }
@@ -519,6 +689,9 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     let args: Vec<str> = std.os.args()
     let port: u16 = 8099u16
     let dir: str = "dist"
+    let data: str = "ichor-data"
+    let mint_dir: str = ""
+    let mint_at: u64 = 0u64
     let i: u64 = 0u64
     while i < args.len() {
         if args[i] == "--port" && i + 1u64 < args.len() {
@@ -526,21 +699,38 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
             port = if p > 65535u64 { 8099u16 } else { p.to_u16() }
         } else if args[i] == "--dir" && i + 1u64 < args.len() {
             dir = args[i + 1u64].clone()
+        } else if args[i] == "--data" && i + 1u64 < args.len() {
+            data = args[i + 1u64].clone()
+        } else if args[i] == "--mint" && i + 1u64 < args.len() {
+            mint_dir = args[i + 1u64].clone()
+            mint_at = i
         }
         i += 1u64
     }
+    // `--mint DIR [seed] [ticks]`: write an honest envelope and four forgeries, then exit. The
+    // board's adversarial cases are reproducible by hand this way, against a real relay.
+    if mint_dir.len() > 0u64 {
+        let seed: u64 = if args.len() > mint_at + 2u64 { std.num.parse_u64(args[mint_at + 2u64]) ?? 7u64 } else { 7u64 }
+        let ticks: u64 = if args.len() > mint_at + 3u64 { std.num.parse_u64(args[mint_at + 3u64]) ?? 3000u64 } else { 3000u64 }
+        return ichor.relay.mint.run(mint_dir, seed, ticks)?
+    }
     let assets: Assets = Assets.load(dir)?
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open(data)
     let hello: str = "ichor relay: serving "
     hello.push(dir)
     hello.push(" on http://127.0.0.1:")
     std.text.push_u64(mut hello, port.to_u64())
+    hello.push("  board holds ")
+    std.text.push_u64(mut hello, ichor.relay.store.Store.count(store))
+    hello.push(" verified entries from ")
+    hello.push(store.dir.clone())
     hello.push("\n")
-    let line: std.bytes.Bytes = bytes_of(hello)
-    let _ = try std.sys.Stdio.write_out(line.view_of())
+    let banner: std.bytes.Bytes = bytes_of(hello)
+    let _ = try std.sys.Stdio.write_out(banner.view_of())
     let listener: std.os.Fd = std.sys.Net.listen(
         std.sys.SocketAddr.unspecified(port),
         std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 },
     )?
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-    serve(move listener, assets, stop)?
+    serve(move listener, assets, mut store, stop)?
 }

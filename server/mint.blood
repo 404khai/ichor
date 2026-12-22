@@ -1,0 +1,207 @@
+namespace ichor.relay.mint
+
+/// Mints the envelopes a sceptic needs to attack the relay by hand: an honest solo match, the same
+/// tape with a forged score, a tape with one word replaced, one sealed envelope that claims a
+/// different engine version, and a truncated one. Everything here runs the engine directly, so the
+/// only thing left under test is what the relay answers.
+///
+///   ./ichor-relay --mint <out dir> [seed] [ticks]
+pub fn run(dir: str, seed: u64, ticks: u64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let (honest, score) = honest(seed, ticks)
+    write(dir, "honest.env", honest.view_of())?
+    write(dir, "forged.env", forged(seed, ticks, 5i32).view_of())?
+    write(dir, "tampered.env", tampered(seed, ticks).view_of())?
+    write(dir, "other-engine.env", other_engine(seed, ticks).view_of())?
+    let cut: u64 = honest.len() / 2u64
+    write(dir, "truncated.env", honest.view_of()[0u64..cut])?
+    write(dir, "duel.env", duel(seed, ticks).view_of())?
+
+    let banner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    banner.push_str("minted 6 envelopes into ")
+    banner.push_str(dir)
+    banner.push_str(" · seed ")
+    banner.push_u64(seed)
+    banner.push_str(" · ")
+    banner.push_u64(ticks)
+    banner.push_str(" ticks · honest score ")
+    push_i32(mut banner, score)
+    banner.push_str("\n")
+    let _ = try std.sys.Stdio.write_out(banner.view_of())
+}
+
+/// An honest solo envelope: the scripted tape, every checkpoint the replay would record, and the
+/// claims the run really makes. Returns it with the score the tape earns.
+pub fn honest(seed: u64, ticks: u64) -> (Vec<u8>, i32) {
+    let tape: Vec<u32> = scripted(seed, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let bytes: Vec<u8> = ichor.envelope.encode_solo(
+        seed, ticks, empty(), tape.view_of(), cps, claims_of(scores, winner, final_hash),
+    )
+    (bytes, scores[0u64])
+}
+
+/// The honest tape with `extra` kills added to slot 0's claim, and nothing else changed: the
+/// checksums are valid, the checkpoints are true, only the summary lies.
+pub fn forged(seed: u64, ticks: u64, extra: i32) -> Vec<u8> {
+    let tape: Vec<u32> = scripted(seed, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let better: [i32; 4] = scores
+    better[0u64] = scores[0u64] + extra
+    ichor.envelope.encode_solo(seed, ticks, empty(), tape.view_of(), cps, claims_of(better, winner, final_hash))
+}
+
+/// The honest tape with the input word halfway through replaced. It is replaced rather than
+/// bit-flipped, because one flipped aim bit only matters on a tick that fires, while a different
+/// direction changes the world from that tick on.
+pub fn tampered(seed: u64, ticks: u64) -> Vec<u8> {
+    let tape: Vec<u32> = scripted(seed, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let words: Vec<u32> = tape.clone()
+    words[ticks / 2u64] = ichor.input.pack(7u8, 200u16, true, true, false, false)
+    ichor.envelope.encode_solo(seed, ticks, empty(), words.view_of(), cps, claims_of(scores, winner, final_hash))
+}
+
+/// The honest envelope with its engine-version field rewritten and its trailer recomputed, which is
+/// what a client built against another engine version would look like.
+pub fn other_engine(seed: u64, ticks: u64) -> Vec<u8> {
+    let (bytes, _) = honest(seed, ticks)
+    reseal(patch_u32(bytes.view_of(), 16u64, ichor.envelope.VERSION + 1u32).view_of())
+}
+
+/// A honest two-peer match, each lane a different scripted stream: the shape a duel submits.
+pub fn duel(seed: u64, ticks: u64) -> Vec<u8> {
+    let lane0: Vec<u32> = scripted(seed, ticks)
+    let lane1: Vec<u32> = scripted(seed + 1000u64, ticks)
+    let a: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let cps: Vec<ichor.envelope.Cp> = Vec.with_capacity<ichor.envelope.Cp>(ticks / ichor.hash.HASH_INTERVAL + 2u64)
+    cps.push(ichor.envelope.Cp { tick: 0u64, hash: ichor.hash.world(a) })
+    let t: u64 = 0u64
+    while t < ticks {
+        ichor.arena.duel_tick(mut a, lane0[t], lane1[t])
+        let now: u64 = ichor.arena.tick_of(a)
+        if now % ichor.hash.HASH_INTERVAL == 0u64 {
+            cps.push(ichor.envelope.Cp { tick: now, hash: ichor.hash.world(a) })
+        }
+        t += 1u64
+    }
+    let scores: [i32; 4] = [
+        ichor.arena.score(a, 0u64),
+        ichor.arena.score(a, 1u64),
+        ichor.arena.score(a, 2u64),
+        ichor.arena.score(a, 3u64),
+    ]
+    let winner: u32 = if scores[0u64] > scores[1u64] {
+        0u32
+    } else if scores[1u64] > scores[0u64] {
+        1u32
+    } else {
+        0xffff_ffffu32
+    }
+    ichor.envelope.encode_duel(seed, ticks, lane0.view_of(), lane1.view_of(), cps, claims_of(scores, winner, ichor.hash.world(a)))
+}
+
+/// The first tick at which the relay's own checkpoints can notice `tampered`, for assertions.
+pub fn tamper_shows_at(ticks: u64) -> u64 {
+    let at: u64 = ticks / 2u64
+    let g: u64 = ichor.hash.HASH_INTERVAL
+    (at / g + 1u64) * g
+}
+
+fn write(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, name)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    let _ = try std.sys.Fs.write(path, buf.into_vec())
+}
+
+fn push_i32(mut b: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        b.push_str("-")
+        b.push_u64(0u64 - v.to_u32().to_u64())
+    } else {
+        b.push_u64(v.to_u32().to_u64())
+    }
+}
+
+fn empty() -> [u8; 0] {
+    []
+}
+
+fn scripted(seed: u64, length: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(length)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
+    let i: u64 = 0u64
+    while i < length {
+        let dir: u8 = ((i / 17u64) % 8u64).to_u8() + 1u8
+        let aim: u16 = ichor.rng.Stream.below(mut s, 256u32).to_u16()
+        let fire: bool = ichor.rng.Stream.below(mut s, 100u32) < 60u32
+        out.push(ichor.input.pack(dir, aim, fire, false, false, false))
+        i += 1u64
+    }
+    out
+}
+
+fn winner_of(scores: [i32; 4], players: u64) -> u32 {
+    let best: i32 = scores[0u64]
+    let at: u32 = 0u32
+    let i: u64 = 1u64
+    let tie: bool = false
+    while i < players {
+        if scores[i] > best {
+            best = scores[i]
+            at = i.to_u32()
+            tie = false
+        } else if scores[i] == best {
+            tie = true
+        }
+        i += 1u64
+    }
+    if tie { 0xffff_ffffu32 } else { at }
+}
+
+fn honest_solo(seed: u64, ticks: u64, tape: [u32]) -> (Vec<ichor.envelope.Cp>, [u8; 32], [i32; 4], u32) {
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let cps: Vec<ichor.envelope.Cp> = Vec.with_capacity<ichor.envelope.Cp>(ticks / ichor.hash.HASH_INTERVAL + 2u64)
+    cps.push(ichor.envelope.Cp { tick: 0u64, hash: ichor.hash.world(a) })
+    let t: u64 = 0u64
+    while t < ticks {
+        ichor.arena.tick(mut a, tape[t])
+        let now: u64 = ichor.arena.tick_of(a)
+        if now % ichor.hash.HASH_INTERVAL == 0u64 {
+            cps.push(ichor.envelope.Cp { tick: now, hash: ichor.hash.world(a) })
+        }
+        t += 1u64
+    }
+    let scores: [i32; 4] = [
+        ichor.arena.score(a, 0u64),
+        ichor.arena.score(a, 1u64),
+        ichor.arena.score(a, 2u64),
+        ichor.arena.score(a, 3u64),
+    ]
+    (cps, ichor.hash.world(a), scores, winner_of(scores, 4u64))
+}
+
+fn claims_of(scores: [i32; 4], winner: u32, final_hash: [u8; 32]) -> ichor.envelope.Claims {
+    ichor.envelope.Claims { scores: scores, winner: winner, final_hash: final_hash }
+}
+
+fn reseal(bytes: [u8]) -> Vec<u8> {
+    let body_end: u64 = bytes.len() - 32u64
+    let trailer: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let out: Vec<u8> = []
+    out.push_bytes(bytes[0u64..body_end])
+    out.push_bytes(trailer)
+    out
+}
+
+fn patch_u32(bytes: [u8], at: u64, v: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out[at + i] = (v >> (i * 8u64).to_u32()).to_u8()
+        i += 1u64
+    }
+    out
+}

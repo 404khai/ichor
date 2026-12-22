@@ -67,7 +67,9 @@ test "checkpoint records round-trip through the other-peer slot" {
 }
 
 test "every route answers with a status line" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
     let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-lb-test")
     let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     page.push_str("<html></html>")
     let assets: ichor.relay.Assets = ichor.relay.Assets {
@@ -75,15 +77,18 @@ test "every route answers with a status line" {
         replay: page.clone(),
         js: page.clone(),
         duel: page.clone(),
+        board: page.clone(),
+        proof: page.clone(),
         wasm: page,
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     let empty_path: std.bytes.Bytes = bytes_of("")
-    ichor.relay.handle(mut r, "GET", "/", "", empty_path.view_of(), mut out, assets)
+    ichor.relay.handle(mut r, mut store, "GET", "/", "", empty_path.view_of(), mut out, assets)
     assert starts_with(out.view_of(), "HTTP/1.1 200 OK")
     let miss: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    ichor.relay.handle(mut r, "GET", "/nope", "", empty_path.view_of(), mut miss, assets)
+    ichor.relay.handle(mut r, mut store, "GET", "/nope", "", empty_path.view_of(), mut miss, assets)
     assert starts_with(miss.view_of(), "HTTP/1.1 404 Not Found")
+    }
 }
 
 fn starts_with(hay: [u8], prefix: str) -> bool {
@@ -96,6 +101,206 @@ fn starts_with(hay: [u8], prefix: str) -> bool {
         i += 1u64
     }
     true
+}
+
+// ---- the board: what the relay does with a submission ------------------------------------
+//
+// These drive `ichor.relay.handle` directly, so they cover the whole HTTP edge (routing, the query,
+// the body, the JSON) without a socket and without a clock. The envelopes come from
+// `ichor.relay.mint`, which runs the engine itself: an honest match, a forged score over the same
+// tape, a tape with one word replaced, and a client from another engine version.
+
+fn contains(hay: str, needle: str) -> bool {
+    let hit: Option<u64> = try { Option.Some(hay.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    hit is .Some { .. }
+}
+
+fn body_after_head(out: [u8]) -> str {
+    let sep: std.bytes.Bytes = bytes_of("\r\n\r\n")
+    let at: u64 = 0u64
+    let found: u64 = 0xffff_ffff_ffff_ffffu64
+    while at + 4u64 <= out.len() {
+        if out[at] == 13u8 && out[at + 1u64] == 10u8 && out[at + 2u64] == 13u8 && out[at + 3u64] == 10u8 {
+            found = at + 4u64
+            at = out.len()
+        } else {
+            at += 1u64
+        }
+    }
+    let _ = sep
+    if found == 0xffff_ffff_ffff_ffffu64 { return "" }
+    ichor.relay.text_of(out[found..out.len()])
+}
+
+fn post(mut r: ichor.relay.Relay, mut store: ichor.relay.store.Store, path: str, query: str, body: [u8]) -> (u64, str) needs { std.sys.Fs } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    ichor.relay.handle(mut r, mut store, "POST", path, query, body, mut out, stub_assets())
+    let head: str = body_after_head(out.view_of())
+    let status: u64 = if starts_with(out.view_of(), "HTTP/1.1 200 ") {
+        200u64
+    } else if starts_with(out.view_of(), "HTTP/1.1 422 ") {
+        422u64
+    } else if starts_with(out.view_of(), "HTTP/1.1 400 ") {
+        400u64
+    } else {
+        0u64
+    }
+    (status, head)
+}
+
+fn get(mut r: ichor.relay.Relay, mut store: ichor.relay.store.Store, path: str, query: str) -> (u64, str, Vec<u8>) needs { std.sys.Fs } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let empty: std.bytes.Bytes = bytes_of("")
+    ichor.relay.handle(mut r, mut store, "GET", path, query, empty.view_of(), mut out, stub_assets())
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(out.len())
+    bytes.push_bytes(out.view_of())
+    (if starts_with(out.view_of(), "HTTP/1.1 200 ") { 200u64 } else { 0u64 }, body_after_head(out.view_of()), bytes)
+}
+
+fn score_text(v: i32) -> str {
+    let t: str = ""
+    ichor.relay.store.push_i32(mut t, v)
+    t
+}
+
+test "an honest submission is verified and the board keeps the simulated score" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-board-honest")
+    let (env, score) = ichor.relay.mint.honest(5u64, 480u64)
+    let query: str = "name=alpha&score="
+    query.push(score_text(score))
+    let (status, body) = post(mut r, mut store, "/submit", query, env.view_of())
+    assert status == 200u64
+    assert contains(body, "\"verdict\":\"verified\"")
+    assert contains(body, "\"name\":\"alpha\"")
+    assert contains(body, "\"score\":")
+    assert contains(body, score_text(score))
+    assert contains(body, "\"discrepancy\":false")
+    assert ichor.relay.store.Store.count(store) >= 1u64
+    }
+}
+
+test "a forged claim is corrected and the discrepancy is recorded" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-board-forged")
+    let (_, score) = ichor.relay.mint.honest(5u64, 480u64)
+    let lie: i32 = score + 9i32
+    let query: str = "name=cheat&score="
+    query.push(score_text(lie))
+    let (status, body) = post(mut r, mut store, "/submit", query, ichor.relay.mint.forged(5u64, 480u64, 9i32).view_of())
+    assert status == 200u64
+    assert contains(body, "\"verdict\":\"corrected\"")
+    assert contains(body, "\"discrepancy\":true")
+    assert contains(body, "\"claimed_score\":")
+    assert contains(body, score_text(lie))
+    // The stored score is the server's, so the lie cannot buy a better rank.
+    assert contains(body, "\"score\":")
+    assert contains(body, score_text(score))
+    }
+}
+
+test "a tape with one word replaced is refused with the first tick that disagrees" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-board-tampered")
+    let ticks: u64 = 480u64
+    let (status, body) = post(mut r, mut store, "/submit", "name=liar&score=99", ichor.relay.mint.tampered(5u64, ticks).view_of())
+    assert status == 422u64
+    assert contains(body, "\"verdict\":\"diverged\"")
+    let first_bad: str = "\"first_bad_tick\":"
+    std.text.push_u64(mut first_bad, ichor.relay.mint.tamper_shows_at(ticks))
+    assert contains(body, first_bad)
+    assert ichor.relay.store.Store.count(store) == 0u64
+    }
+}
+
+test "a client from another engine version is refused with a reason" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-board-version")
+    let (status, body) = post(mut r, mut store, "/submit", "name=future&score=1", ichor.relay.mint.other_engine(5u64, 480u64).view_of())
+    assert status == 422u64
+    assert contains(body, "\"verdict\":\"refused\"")
+    assert contains(body, "different engine version")
+    // A body too short to hold a header is not an envelope at all, and the trailer cannot be
+    // checked on a blob that was cut short, so neither may reach the board.
+    let (cut_status, cut_body) = post(mut r, mut store, "/submit", "name=cut&score=1", bytes_of("ICHOR-ENVshort").view_of())
+    assert cut_status == 400u64
+    assert contains(cut_body, "not an envelope")
+    let (honest_bytes, _) = ichor.relay.mint.honest(5u64, 480u64)
+    let half: u64 = honest_bytes.len() / 2u64
+    let (trunc_status, trunc_body) = post(mut r, mut store, "/submit", "name=cut&score=1", honest_bytes.view_of()[0u64..half])
+    assert trunc_status == 422u64
+    assert contains(trunc_body, "checksum")
+    assert ichor.relay.store.Store.count(store) == 0u64
+    }
+}
+
+test "a stored replay comes back byte for byte and the board links it" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-board-replay")
+    let (env, score) = ichor.relay.mint.honest(5u64, 480u64)
+    let query: str = "name=watch&score="
+    query.push(score_text(score))
+    let before: u64 = ichor.relay.store.Store.count(store)
+    let (status, _) = post(mut r, mut store, "/submit", query, env.view_of())
+    assert status == 200u64
+    assert ichor.relay.store.Store.count(store) == before + 1u64
+    let path: str = "/replay/"
+    let id: u64 = before + 1u64
+    std.text.push_u64(mut path, id)
+    let (get_status, _body, bytes) = get(mut r, mut store, path, "")
+    assert get_status == 200u64
+    // Ids restart at 1 for a fresh store, but the bytes are what matters: the relay hands back
+    // exactly what it accepted, so the viewer and the verifier see the same thing.
+    let body_start: u64 = bytes.len() - env.len()
+    assert bytes.len() > env.len()
+    let i: u64 = 0u64
+    let same: bool = true
+    while i < env.len() {
+        if bytes[body_start + i] != env[i] { same = false }
+        i += 1u64
+    }
+    assert same
+    // And the board lists it with a link a sceptic can open.
+    let (board_status, board, _) = get(mut r, mut store, "/leaderboard", "limit=5")
+    assert board_status == 200u64
+    assert contains(board, "\"verifier\":\"ichor-verify-v1\"")
+    assert contains(board, "\"replay\":\"/replay/")
+    assert contains(board, "\"name\":\"watch\"")
+    }
+}
+
+test "a stored entry survives a restart with its mode and discrepancy intact" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let dir: str = "/tmp/ichor-board-restart"
+    let first: ichor.relay.store.Store = ichor.relay.store.Store.open(dir)
+    let before: u64 = ichor.relay.store.Store.count(first)
+    let query: str = "name=persist&score=3"
+    let (status, _) = post(mut r, mut first, "/submit", query, ichor.relay.mint.forged(5u64, 240u64, 5i32).view_of())
+    assert status == 200u64
+    // A relay restart re-reads the journal instead of trusting memory, so the entry a sceptic sees
+    // afterwards must be the same one that was written: same mode, same discrepancy flag.
+    let second: ichor.relay.store.Store = ichor.relay.store.Store.open(dir)
+    assert ichor.relay.store.Store.count(second) == before + 1u64
+    let board: Vec<ichor.relay.store.Entry> = ichor.relay.store.Store.board(second, 100u64)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < board.len() {
+        if board[i].name == "persist" {
+            found = true
+            assert !board[i].duel
+            assert board[i].discrepancy
+            assert board[i].verdict == "corrected"
+        }
+        i += 1u64
+    }
+    assert found
+    }
 }
 
 test "query parameters are read as numbers" {
@@ -117,6 +322,8 @@ fn stub_assets() -> ichor.relay.Assets {
         replay: page.clone(),
         js: page.clone(),
         duel: page.clone(),
+        board: page.clone(),
+        proof: page.clone(),
         wasm: page,
     }
 }
@@ -338,7 +545,7 @@ fn read_port(slot: u64) -> u16 {
 }
 
 test "two peers agree over the real relay through loss and a reconnect" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Fs = std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         // The relay runs on the pool thread and the match on this one: the listener is linear, so
         // it can only be opened where it is used, and the port comes back through a shared box.
         let slot: u64 = std.hot.box_new_shared<u16>(0u16)
@@ -360,7 +567,8 @@ test "two peers agree over the real relay through loss and a reconnect" {
                             .Err(_) => 0u16,
                         }
                         publish_port(slot, bound)
-                                            match (try ichor.relay.serve(move listener, stub_assets(), stop)) {
+                                            let store: ichor.relay.store.Store = ichor.relay.store.Store.open("/tmp/ichor-relay-board-test")
+                        match (try ichor.relay.serve(move listener, stub_assets(), mut store, stop)) {
                             .Ok(_) => true,
                             .Err(_) => false,
                         }

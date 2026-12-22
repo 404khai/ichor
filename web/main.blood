@@ -382,6 +382,8 @@ struct Duel {
     pres: ichor.present.Present
     fb: ichor.render.Fb
     slot: u8
+    seed: u64
+    log: ichor.hash.Log
 }
 
 @export("ic_duel_open")
@@ -390,12 +392,17 @@ pub fn c_duel_open(seed_lo: u32, seed_hi: u32, slot: u32) -> u64 {
     let mine: u8 = slot.to_u8() % 2u8
     let pres: ichor.present.Present = ichor.present.Present.new()
     ichor.present.Present.focus_on(mut pres, mine)
+    let a: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let log: ichor.hash.Log = ichor.hash.Log.new()
+    ichor.hash.Log.record(mut log, a)
     let d: Duel = Duel {
-        arena: ichor.arena.start_duel(seed)
+        arena: a
         session: ichor.net.Session.new(mine)
         pres: pres
         fb: ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
         slot: mine
+        seed: seed
+        log: log
     }
     std.hot.box_new<Duel>(d)
 }
@@ -458,6 +465,10 @@ pub fn c_duel_advance(handle: u64, budget: u32) -> u32 {
     let ran: u64 = 0u64
     while ran < budget.to_u64() {
         if !ichor.net.Session.advance(mut d.session, mut d.arena) { break }
+        let now: u64 = ichor.arena.tick_of(d.arena)
+        if now % ichor.hash.HASH_INTERVAL == 0u64 {
+            ichor.hash.Log.record(mut d.log, d.arena)
+        }
         ran += 1u64
     }
     if ran > 0u64 { ichor.present.Present.sync(mut d.pres, d.arena) }
@@ -546,6 +557,60 @@ pub fn c_duel_hash(handle: u64, mut out: [u8]) -> u32 {
         out[i] = raw[i]
         i += 1u64
     }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// The match as a verifiable envelope: both tapes, the checkpoints this client recorded, and the
+/// claims it makes. A relay re-simulates it and either agrees or says where it stopped agreeing.
+@export("ic_duel_envelope")
+pub fn c_duel_envelope(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let ticks: u64 = ichor.arena.tick_of(d.arena)
+    let lane0: [u32] = ichor.net.Session.local_from(d.session, 0u64)
+    let lane1: [u32] = ichor.net.Session.remote_from(d.session, 0u64)
+    let cps: Vec<ichor.envelope.Cp> = Vec.with_capacity<ichor.envelope.Cp>(ichor.hash.Log.len(d.log))
+    let i: u64 = 0u64
+    while i < ichor.hash.Log.len(d.log) {
+        let c: view ichor.hash.Checkpoint = ichor.hash.Log.at(d.log, i)
+        cps.push(ichor.envelope.Cp { tick: ichor.hash.Checkpoint.tick_of(c), hash: ichor.hash.Checkpoint.world_hash(c) })
+        i += 1u64
+    }
+    let scores: [i32; 4] = [
+        ichor.arena.score(d.arena, 0u64),
+        ichor.arena.score(d.arena, 1u64),
+        ichor.arena.score(d.arena, 2u64),
+        ichor.arena.score(d.arena, 3u64),
+    ]
+    let winner: u32 = if scores[0u64] > scores[1u64] {
+        0u32
+    } else if scores[1u64] > scores[0u64] {
+        1u32
+    } else {
+        0xffff_ffffu32
+    }
+    let claims: ichor.envelope.Claims = ichor.envelope.Claims {
+        scores: scores
+        winner: winner
+        final_hash: ichor.hash.world(d.arena)
+    }
+    let bytes: Vec<u8> = ichor.envelope.encode_duel(d.seed, ticks, lane0, lane1, cps, claims)
+    let n: u64 = ichor.math.min_u64(bytes.len(), out.len())
+    let k: u64 = 0u64
+    while k < n {
+        out[k] = bytes[k]
+        k += 1u64
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// How long the envelope for this match would be, so the host can allocate once.
+@export("ic_duel_envelope_len")
+pub fn c_duel_envelope_len(handle: u64) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let ticks: u64 = ichor.arena.tick_of(d.arena)
+    let n: u64 = ichor.envelope.HEADER_BYTES + ticks * 8u64 + ichor.hash.Log.len(d.log) * 40u64 + 64u64
     std.hot.box_put<Duel>(handle, move d)
     n.to_u32()
 }

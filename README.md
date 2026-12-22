@@ -86,6 +86,54 @@ you would rather not run the headless client, `tools/duel-peer.mjs` plays a peer
 same protocol) and takes `--loss`, `--jitter`, `--drop-after`, `--drop-for`, `--bad-hash` to make
 the link and the peer misbehave on purpose.
 
+## Verified play
+
+A score is worth what a stranger can check. So the game does not keep a board: the relay does, and
+the relay never believes a client. At the end of a match the page uploads what it recorded and prints
+the answer it gets back:
+
+```text
+POST /verify                    re-simulate this blob, do not store it
+POST /submit?name=&score=       same, then file it on the board
+GET  /leaderboard?limit=        the board, ranked by the score the server computed
+GET  /replay/<id>               the exact bytes that were accepted
+```
+
+A submission is either a `.ichor` replay (what a solo match writes with <kbd>P</kbd>) or an
+**envelope**: both tapes of a duel, the checkpoints that client recorded, and its claims:
+
+```text
+header (120 bytes):
+magic "ICHOR-EN" · envelope_version u32 · kind u32 (0 solo, 1 duel) · engine_version u32 · tick_hz u32
+seed u64 · ticks u64 · lanes u32 · claimed scores i32×4 · claimed winner u32
+claimed final world [u8;32] · checkpoint_count u32 · replay_bytes u32 · lane0 words u64 · lane1 words u64
+body:
+embedded replay   replay_bytes of a .ichor file (a duel submits 0 here)
+lane0             lane0 words × u32      (the submitting peer's tape)
+lane1             lane1 words × u32      (the other peer's tape, as the relay served it)
+checkpoints       checkpoint_count × { tick u64, world [u8;32] }
+trailer           BLAKE3 over everything above
+```
+
+The answer is one of four verdicts, and the second two are the interesting ones:
+
+| verdict | meaning |
+| --- | --- |
+| `verified` | every checkpoint and every claim matched a fresh native run |
+| `corrected` | the tape is fine but the claim was not: the board keeps **the server's** score and records the claimed one beside it |
+| `diverged` | a recorded checkpoint disagrees with the re-simulation: refused, with `first_bad_tick` |
+| `refused` | not an envelope, bad checksum, or written by another engine version — with the reason |
+
+`corrected` is the quiet one. A forger who edits only the score gets a matching tape and true
+checkpoints, so there is nothing to catch — but there is also nothing to gain: the row on the board
+shows the kills the tape earns, and `"discrepancy": true` says the client tried.
+
+`./ichor-relay --mint <dir> [seed] [ticks]` writes the six blobs this is tested against — honest,
+forged score, one replaced input word, a different engine version, a truncated file, and an honest
+duel — so anyone can attack a running relay by hand. `server/relay_tests.blood` drives the same
+cases through the real router, and `node tools/wasm-duel-envelope.mjs` proves the envelope the
+browser builds is one the native relay accepts.
+
 ## Replays
 
 A replay is a header, the input tape, and a checkpoint log:
@@ -122,7 +170,7 @@ wasm IR).
 
 ```sh
 blood load .                                     # stage the store once
-blood test                                       # 25 tests: determinism, replay, golden frame, lockstep
+blood test                                       # 42 tests: determinism, replay, golden frame, lockstep, verification
 blood build ichor.main -o ichor                  # native CLI
 tools/build.sh                                   # dist/: ichor.wasm + the HTML/JS shell
 tools/serve.sh 8080                              # build + relay: static files and /api rooms
@@ -190,7 +238,7 @@ rasteriser, and the host renders at display rate from interpolated state.
 | `web/main.blood` | the Wasm export surface (`ic_*`) |
 | `web/shell/` | `index.html`, `replay.html`, `ichor.js` — a host that packs inputs and blits |
 | `web/shell/duel.js` | the room: waiting, polling, checkpoint exchange, desync banner, resume |
-| `server/main.blood` | the relay: static build plus one room per name |
+| `server/main.blood` | the relay: static build, one room per name, and the verified board |
 | `server/link.blood` | the same wire protocol from the client side, for the socket test |
 | `tools/serve.sh` | build the bundle and the relay, serve both on one port |
 | `tools/duel-peer.mjs` | a headless peer for the browser build, with knobs for loss and jitter |

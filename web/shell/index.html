@@ -136,13 +136,14 @@
       <kbd>Shift</kbd> dash · <kbd>Space</kbd> shield · <kbd>Q</kbd> swap weapon ·
       <kbd>R</kbd> restart · <kbd>P</kbd> save replay · <kbd>V</kbd> verify
     </div>
-    <div><a href="replay.html">replay viewer</a> · <a href="#" id="newduel">new duel room</a> · <span id="stats">—</span></div>
+    <div><a href="leaderboard.html">leaderboard</a> · <a href="replay.html">replay viewer</a> · <a href="#" id="newduel">new duel room</a> · <span id="stats">—</span></div>
   </div>
   <div id="error" hidden></div>
 </div>
 <script type="module">
 import { loadIchor, packInput, dirFromAxes, WEAPONS, TEAM_NAMES, TEAM_CSS, FB_W, FB_H, TICK_HZ, freshRoom } from './ichor.js'
 import { startDuel } from './duel.js'
+import { createProofPanel, PROOF_CSS, MATCH_TICKS } from './proof.js'
 
 const canvas = document.getElementById('screen')
 const ctx = canvas.getContext('2d', { alpha: false })
@@ -271,6 +272,27 @@ async function boot() {
 
   metaEl.textContent = `seed ${seed} · ${TICK_HZ} Hz sim · engine v${ichor.version}`
 
+  const css = document.createElement('style')
+  css.textContent = PROOF_CSS
+  document.head.appendChild(css)
+
+  // The end-of-match proof. Nothing here is trusted by the relay: it re-simulates the tape and
+  // answers with its own score, which is what the panel prints.
+  const proof = createProofPanel(document.querySelector('.stage'), async (name) => {
+    const bytes = ichor.replayBytes()
+    if (!bytes) throw new Error('nothing has been recorded yet')
+    const hudNow = ichor.hud()
+    const response = await fetch(`/submit?name=${encodeURIComponent(name)}&score=${hudNow.scores[0]}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+    const answer = await response.json().catch(() => ({ verdict: 'refused', reason: `the relay answered ${response.status}` }))
+    if (!response.ok) throw new Error(`${answer.verdict ?? 'refused'} · ${answer.reason ?? response.status}`)
+    return answer
+  })
+
+  let over = false
   let accumulator = 0
   let last = performance.now()
   let frames = 0
@@ -287,6 +309,8 @@ async function boot() {
   const chipShield = document.getElementById('chip-shield')
 
   function restart() {
+    over = false
+    proof.el.hidden = true
     seed = (Date.now() % 0x7fffffff) + 1
     ichor.reset(seed)
     history.replaceState(null, '', `?seed=${seed}`)
@@ -337,7 +361,7 @@ async function boot() {
     accumulator += dt
     const step = 1 / TICK_HZ
     let guard = 0
-    while (accumulator >= step && guard < 6) {
+    while (accumulator >= step && guard < 6 && !over) {
       const [ax, ay] = axes()
       const bucket = ichor.aimAt(pointer.x, pointer.y)
       const swap = keys.has('q')
@@ -370,6 +394,17 @@ async function boot() {
     chipShield.classList.toggle('on', hud.shield > 0)
     const hashText = `tick ${hud.tick} · ${hud.entities} ents`
     if (hashText !== lastHash) { hashEl.textContent = hashText; lastHash = hashText }
+
+    if (!over && hud.tick >= MATCH_TICKS) {
+      over = true
+      accumulator = 0
+      proof.show({
+        mode: 'solo',
+        ticks: hud.tick,
+        scores: hud.scores,
+        label: `seed ${seed} · ${hud.scores[0]} kills`,
+      })
+    }
 
     frames += 1
     if (now - fpsAt >= 500) {
