@@ -406,8 +406,9 @@ priv fn bot_think(mut a: Arena, i: u64) {
     a.aimy[i] = (ady.to_i64() * 65536i64 / alen.to_i64()).to_i32()
 
     // Movement: hold a preferred range band and strafe.
-    let band_hi: i32 = (5 + (i % 3u64).to_i32()) * ichor.math.SUB
-    let band_lo: i32 = 2 * ichor.math.SUB
+    // Personality: derived from the slot, so it is deterministic without extra state.
+    let band_hi: i32 = (4 + ((i * 7u64) % 5u64).to_i32()) * ichor.math.SUB
+    let band_lo: i32 = (1 + ((i * 3u64) % 2u64).to_i32()) * ichor.math.SUB
     let mx: i32 = 0
     let my: i32 = 0
     if d > band_hi {
