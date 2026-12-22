@@ -15,7 +15,7 @@ export const FB_H = 270
 export const TICK_HZ = 60
 
 // Bumped whenever the module changes shape: keeps a stale browser cache out of the way.
-export const BUILD = 'ichor-3'
+export const BUILD = 'ichor-4'
 
 // Lockstep timing: each peer decides its input this many ticks ahead of execution, and the
 // relay is polled this often. A 6-tick delay at 60 Hz is 100 ms of slack, four polls' worth.
@@ -197,6 +197,76 @@ class Ichor {
 
   get version() {
     return this.e.ic_engine_version() >>> 0
+  }
+
+  // ---- puzzles -------------------------------------------------------------------------
+
+  /// Every level the module carries is already proved: the page never solves anything.
+  puzzleCount() {
+    return this.e.ic_puzzle_count() >>> 0
+  }
+
+  puzzlePar(index) {
+    return this.e.ic_puzzle_par(index >>> 0) >>> 0
+  }
+
+  openPuzzle(index) {
+    this.puzzleHandle = this.e.ic_puzzle_open(index >>> 0)
+    if (!this.puzzleHandle) throw new Error(`ic_puzzle_open(${index}) failed`)
+    if (!this.puzzleFbPtr) {
+      this.puzzleFbPtr = this._alloc(this.fbLen)
+      this.puzzleWordsPtr = this._alloc(256)
+    }
+    return this
+  }
+
+  closePuzzle() {
+    if (!this.puzzleHandle) return
+    this.e.ic_puzzle_close(this.puzzleHandle)
+    this.puzzleHandle = 0n
+  }
+
+  /// One action: `kind * 4 + direction index`, the same encoding the proof uses.
+  puzzleAct(action) {
+    return this.e.ic_puzzle_act(this.puzzleHandle, action >>> 0) >>> 0
+  }
+
+  puzzleReset() {
+    return this.e.ic_puzzle_reset(this.puzzleHandle) >>> 0
+  }
+
+  /// `{ par, moves, arrived, dash, actions, explored }`
+  puzzleHud() {
+    const n = this.e.ic_puzzle_hud(this.puzzleHandle, this.puzzleWordsPtr, 6) >>> 0
+    const words = new Uint32Array(this.memory.buffer, this.puzzleWordsPtr, n)
+    return {
+      par: words[0],
+      moves: words[1],
+      arrived: words[2] === 1,
+      dash: words[3],
+      actions: words[4],
+      explored: words[5],
+    }
+  }
+
+  /// The next move of the proven solution, or 0xffffffff once the player is off it.
+  puzzleGhost() {
+    return this.e.ic_puzzle_ghost(this.puzzleHandle) >>> 0
+  }
+
+  puzzleHint(on) {
+    return this.e.ic_puzzle_hint(this.puzzleHandle, on ? 1 : 0) >>> 0
+  }
+
+  puzzleSolution() {
+    const n = this.e.ic_puzzle_solution(this.puzzleHandle, this.puzzleWordsPtr, 64) >>> 0
+    return Array.from(new Uint32Array(this.memory.buffer, this.puzzleWordsPtr, n))
+  }
+
+  puzzleRender(alpha) {
+    const q = Math.round(Math.max(0, Math.min(1, alpha)) * 65536)
+    const n = this.e.ic_puzzle_render(this.puzzleHandle, q | 0, this.puzzleFbPtr, this.fbLen) >>> 0
+    return new Uint8Array(this.memory.buffer, this.puzzleFbPtr, n)
   }
 
   // ---- duel ----------------------------------------------------------------------------

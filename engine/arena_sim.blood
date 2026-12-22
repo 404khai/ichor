@@ -73,6 +73,39 @@ pub fn start(seed: u64) -> Arena {
     a
 }
 
+/// Builds a puzzle world: one body on the level's spawn, the level's walls, no bots and no
+/// pickups. The tick is untouched — a puzzle is the arena given fewer bodies and other walls.
+pub fn start_puzzle(seed: u64, walls: [[i32; 4]; 12], wall_n: u64, spawn: [i32; 2]) -> Arena {
+    let a: Arena = Arena.new(seed)
+    a.duel = 2u8
+    a.walls = walls
+    a.wall_n = wall_n
+    a.pickup_timer = 0
+    let i: u64 = spawn_slot(mut a)
+    a.kind[i] = KIND_PLAYER
+    a.team[i] = 0u8
+    a.px[i] = spawn[0] * ichor.math.SUB + ichor.math.SUB / 2
+    a.py[i] = spawn[1] * ichor.math.SUB + ichor.math.SUB / 2
+    a.vx[i] = 0
+    a.vy[i] = 0
+    a.aimx[i] = 65536
+    a.aimy[i] = 0
+    a.hp[i] = PLAYER_HP
+    a.shield[i] = 0
+    a.weapon[i] = WEAPON_PULSE
+    a.cooldown[i] = 0
+    a.ammo[i] = 400
+    a.dash_cd[i] = 0
+    a.dash_t[i] = 0
+    a.shield_cd[i] = 0
+    a.human = handle_at(a, i)
+    a
+}
+
+pub fn is_puzzle(a: Arena) -> bool {
+    a.duel == 2u8
+}
+
 /// Advances the world by exactly one tick from one input word: solo play, where slot 1 is a bot.
 pub fn tick(mut a: Arena, bits: u32) {
     duel_tick(mut a, bits, 0u32)
@@ -329,7 +362,7 @@ priv fn fire_lance(mut a: Arena, owner: u64, bucket: u16) {
     while t < range {
         let x: i32 = a.px[owner] + ax * t / 65536
         let y: i32 = a.py[owner] + ay * t / 65536
-        if point_in_wall(x, y) { return }
+        if hits_wall(a.walls, a.wall_n, x, y) { return }
         let hit: Option<u64> = player_at(a, x, y, PLAYER_R, owner)
         match hit {
             .Some(v) => {
@@ -467,7 +500,7 @@ priv fn bot_think(mut a: Arena, i: u64) {
 
     // Fire when the shot is on and the lane is clear.
     if a.cooldown[i] == 0 {
-        let clear: bool = !segment_hits_wall(a.px[i], a.py[i], a.px[t], a.py[t], 128)
+        let clear: bool = !table_hits_line(a.walls, a.wall_n, a.px[i], a.py[i], a.px[t], a.py[t], 128)
         let chance: i32 = 96 - (d / ichor.math.SUB) * 7
         if a.weapon[i] == WEAPON_LANCE { chance = 92 - d / (2 * ichor.math.SUB) * 11 }
         if clear && chance > 0 && ichor.rng.Stream.below(mut strm, 100u32) < chance.to_u32() {
@@ -485,10 +518,10 @@ priv fn try_fire_for(mut a: Arena, i: u64) {
 }
 
 /// True when a player-sized body at `(x, y)` would be inside a wall or past the arena edge.
-priv fn blocked(x: i32, y: i32) -> bool {
+priv fn blocked(a: Arena, x: i32, y: i32) -> bool {
     if x < PLAYER_R || x > W_SUB - PLAYER_R { return true }
     if y < PLAYER_R || y > H_SUB - PLAYER_R { return true }
-    circle_hits_wall(x, y, PLAYER_R)
+    circle_hits_table(a.walls, a.wall_n, x, y, PLAYER_R)
 }
 
 /// Turns a wanted direction into a clear one: probe two cells ahead and rotate in 45-degree
@@ -504,7 +537,7 @@ priv fn steer_clear(a: Arena, i: u64, want: u8) -> u8 {
             let a1: u8 = (lo + 1).to_u8()
             let a1x: i32 = dir_vector(a1).0
             let a1y: i32 = dir_vector(a1).1
-            if !blocked(a.px[i] + a1x * probe, a.py[i] + a1y * probe) {
+            if !blocked(a, a.px[i] + a1x * probe, a.py[i] + a1y * probe) {
                 return a1
             }
             let hi: i32 = ((want.to_i32() - 1 + step) % 8) + 1
@@ -512,7 +545,7 @@ priv fn steer_clear(a: Arena, i: u64, want: u8) -> u8 {
         }
         let cx: i32 = dir_vector(cand).0
         let cy: i32 = dir_vector(cand).1
-        if !blocked(a.px[i] + cx * probe, a.py[i] + cy * probe) {
+        if !blocked(a, a.px[i] + cx * probe, a.py[i] + cy * probe) {
             return cand
         }
         step += 1
@@ -564,8 +597,8 @@ priv fn step_player(mut a: Arena, i: u64) {
 
 priv fn resolve_collision(mut a: Arena, i: u64) {
     let k: u64 = 0u64
-    while k < wall_count() {
-        let (wx, wy, ww, wh) = wall_rect(k)
+    while k < a.wall_n {
+        let (wx, wy, ww, wh) = rect_of(a.walls, k)
         let cx: i32 = ichor.math.clamp(a.px[i], wx, wx + ww)
         let cy: i32 = ichor.math.clamp(a.py[i], wy, wy + wh)
         let dx: i32 = a.px[i] - cx
@@ -640,7 +673,7 @@ priv fn step_bullets(mut a: Arena) {
                 while s < steps && !dead {
                     a.px[i] += a.vx[i] / steps
                     a.py[i] += a.vy[i] / steps
-                    if point_in_wall(a.px[i], a.py[i]) {
+                    if hits_wall(a.walls, a.wall_n, a.px[i], a.py[i]) {
                         dead = true
                     } else {
                         let victim: Option<u64> = player_at(a, a.px[i], a.py[i], PLAYER_R + BULLET_R, a.owner[i].to_u64())

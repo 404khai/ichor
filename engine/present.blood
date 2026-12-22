@@ -23,6 +23,11 @@ pub const WHITE: ichor.render.Rgb = ichor.render.Rgb { r: 255u8, g: 255u8, b: 25
 
 /// Camera zoom: 1.7 pixels per arena pixel, i.e. a ~28x16 cell window on a 480x270 frame.
 pub const ZOOM: f32 = 1.7
+/// The goal marker and the hint chevron: bright enough to read on the dark board, and only ever
+/// drawn by the puzzle screen.
+pub const GOAL_GLOW: ichor.render.Rgb = ichor.render.rgb(120u8, 255u8, 190u8)
+pub const HINT: ichor.render.Rgb = ichor.render.rgb(255u8, 226u8, 120u8)
+pub const HINT_CORE: ichor.render.Rgb = ichor.render.rgb(255u8, 255u8, 240u8)
 
 @derive(Copy)
 pub struct Cam {
@@ -33,6 +38,12 @@ pub struct Cam {
 
 pub fn Cam.at(x: f32, y: f32) -> Cam {
     Cam { x: x, y: y, scale: ZOOM }
+}
+
+/// The whole arena at one pixel per sub-unit: 48 by 27 cells fill the frame exactly. Puzzles use
+/// this because the point of a puzzle is the plan over the whole room, not the view from a body.
+pub fn Cam.full() -> Cam {
+    Cam { x: ichor.arena.W_SUB.to_f32() * 0.5, y: ichor.arena.H_SUB.to_f32() * 0.5, scale: 1.0 }
 }
 
 pub fn Cam.sx(c: Cam, xs: i32) -> f32 {
@@ -239,6 +250,66 @@ fn update_camera(mut p: Present, a: ichor.arena.Arena, alpha: f32) -> Cam {
     Cam.at(p.cam_x, p.cam_y)
 }
 
+/// The whole board at once, no follow and no zoom: a puzzle is a plan over the room, so the room is
+/// what has to be on screen. Everything else is the same frame as [[draw]].
+pub fn draw_board(mut fb: ichor.render.Fb, mut p: Present, a: ichor.arena.Arena, alpha: f32) {
+    if p.cur_x.len() < ichor.arena.slot_count(a) {
+        Present.sync(mut p, a)
+    }
+    let cam: Cam = Cam.full()
+    fb.backdrop(BG_TOP, BG_BOTTOM)
+    let tick: u64 = ichor.arena.tick_of(a)
+    draw_grid(mut fb, cam)
+    draw_walls(mut fb, cam, a)
+    let n: u64 = ichor.arena.slot_count(a)
+    let i: u64 = 0u64
+    while i < n {
+        if ichor.arena.is_live(a, i) {
+            let v: ichor.arena.EntityView = ichor.arena.view(a, i)
+            if v.kind == ichor.arena.KIND_PLAYER && v.hp > 0 {
+                draw_player(mut fb, p, cam, i, v, alpha, tick)
+            }
+        }
+        i += 1u64
+    }
+    draw_sparks(mut fb, p, cam)
+    fb.vignette(0.5)
+}
+
+/// Where a cell centre lands on screen for the whole-board camera, so a host can mark a goal or
+/// draw a hinted move without knowing the camera.
+pub fn board_to_screen(cx: i32, cy: i32) -> (f32, f32) {
+    let cam: Cam = Cam.full()
+    (cam.sx(cx * ichor.math.SUB + ichor.math.SUB / 2), cam.sy(cy * ichor.math.SUB + ichor.math.SUB / 2))
+}
+
+/// Draws the goal and, when a hint is asked for, the next proven move as a bright chevron. Marking
+/// the board lives here, with the rest of the presentation, so the page never has to guess a scale.
+pub fn draw_goal(mut fb: ichor.render.Fb, level: ichor.puzzle.Level, hint: u8) {
+    let cam: Cam = Cam.full()
+    let gx: i32 = level.goal[0u64] * ichor.math.SUB + ichor.math.SUB / 2
+    let gy: i32 = level.goal[1u64] * ichor.math.SUB + ichor.math.SUB / 2
+    let cx: f32 = cam.sx(gx)
+    let cy: f32 = cam.sy(gy)
+    let r: f32 = cam.len(ichor.puzzle.GOAL_R) * 0.75
+    fb.glow(cx, cy, r * 1.6, GOAL_GLOW, 0.55)
+    fb.rect(cx - r, cy - 2.0, r * 2.0, 4.0, GOAL_GLOW, 0.9)
+    fb.rect(cx - 2.0, cy - r, 4.0, r * 2.0, GOAL_GLOW, 0.9)
+}
+
+/// A chevron from the body towards the direction the next proven move goes, so the hint is a shape
+/// on the board rather than a sentence under it.
+pub fn draw_hint(mut fb: ichor.render.Fb, a: ichor.arena.Arena, action: u8) {
+    let i: u64 = ichor.arena.human_handle(a).slot.to_u64()
+    let (px, py) = ichor.arena.position(a, i)
+    let cam: Cam = Cam.full()
+    let (dx, dy) = ichor.puzzle.action_vector(action)
+    let x: f32 = cam.sx(px) + dx.to_f32() * 13.0
+    let y: f32 = cam.sy(py) + dy.to_f32() * 13.0
+    fb.rect(x - 3.0, y - 3.0, 6.0, 6.0, HINT, 0.85)
+    fb.rect(x - 1.0, y - 1.0, 2.0, 2.0, HINT_CORE, 1.0)
+}
+
 /// Draws one frame. `alpha` in `0..1` interpolates from the previous tick to the current one.
 pub fn draw(mut fb: ichor.render.Fb, mut p: Present, a: ichor.arena.Arena, alpha: f32) {
     // A host may draw before it has ever ticked; make sure the interpolation cache covers
@@ -251,7 +322,7 @@ pub fn draw(mut fb: ichor.render.Fb, mut p: Present, a: ichor.arena.Arena, alpha
 
     let tick: u64 = ichor.arena.tick_of(a)
     draw_grid(mut fb, cam)
-    draw_walls(mut fb, cam)
+    draw_walls(mut fb, cam, a)
 
     let n: u64 = ichor.arena.slot_count(a)
     let i: u64 = 0u64
@@ -313,10 +384,11 @@ fn draw_grid(mut fb: ichor.render.Fb, cam: Cam) {
     fb.rect(x0 + cell * ichor.arena.W_CELLS.to_f32() - 2.0, y0, 2.0, cell * ichor.arena.H_CELLS.to_f32(), WALL_EDGE, 0.55)
 }
 
-fn draw_walls(mut fb: ichor.render.Fb, cam: Cam) {
+fn draw_walls(mut fb: ichor.render.Fb, cam: Cam, a: ichor.arena.Arena) {
+    let (table, n) = ichor.arena.Arena.walls_of(a)
     let k: u64 = 0u64
-    while k < ichor.arena.wall_count() {
-        let (wx, wy, ww, wh) = ichor.arena.wall_rect(k)
+    while k < n {
+        let (wx, wy, ww, wh) = ichor.arena.rect_of(table, k)
         let x: f32 = cam.sx(wx)
         let y: f32 = cam.sy(wy)
         let w: f32 = cam.len(ww)

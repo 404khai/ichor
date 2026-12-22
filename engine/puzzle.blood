@@ -1,0 +1,550 @@
+/// Puzzles that ship with a proof.
+///
+/// A level is the arena with its own walls, one body, and a discrete action set: one action is a
+/// fixed number of ticks of a fixed input, so a puzzle is a graph over states at action boundaries
+/// and the simulation is still the only thing that decides anything. Nothing here adds an input to
+/// the tick — the solver and the player push the same words through [[ichor.arena.tick]].
+///
+/// The proof is an artifact: a level stores the seed it was generated from, its walls, its par, the
+/// state count the search explored, and the solution tape itself. [[check]] re-derives all of it, so
+/// a level whose walls moved fails its own proof instead of quietly becoming a different puzzle.
+namespace ichor.puzzle
+
+pub const ACTION_STEP: u8 = 0u8
+pub const ACTION_DASH: u8 = 1u8
+/// Four directions: 1..4 as [[ichor.input.pack]] reads them (north, east, south, west are 1, 3, 5, 7).
+pub const DIRS: [u8; 4] = [1u8, 3u8, 5u8, 7u8]
+pub const ACTIONS: u64 = 8u64
+
+/// Ticks one action covers. Long enough that a step is a visible stride, short enough that a par is
+/// a move count rather than a tick count.
+pub const ACTION_TICKS: u64 = 8u64
+
+pub const MAGIC: [u8; 8] = [73u8, 67u8, 72u8, 79u8, 82u8, 45u8, 80u8, 85u8]
+pub const VERSION: u32 = 1u32
+pub const HEADER_BYTES: u64 = 8u64 + 4u64 + 8u64 + 4u64 + 8u64 + 4u64 + 4u64 + 4u64 + 4u64 + 4u64 + 8u64 + 8u64
+
+/// A body counts as arrived when its centre is this close to the goal's centre.
+pub const GOAL_R: i32 = 300
+
+/// Levels easier than this are thrown away: a puzzle with a two-move answer teaches nothing.
+pub const PAR_FLOOR: u32 = 5u32
+pub const PAR_CAP: u32 = 14u32
+/// Nodes a proof may explore. Above this the level is discarded rather than shipped unproven.
+pub const NODE_BUDGET: u64 = 60_000u64
+pub const MAX_WALLS: u64 = 10u64
+
+pub struct Bad {
+    what: str
+}
+
+pub fn Bad.message(e: Bad) -> str {
+    e.what.clone()
+}
+
+pub struct Level {
+    pub seed: u64
+    pub walls: [[i32; 4]; 12]
+    pub wall_n: u64
+    pub spawn: [i32; 2]
+    pub goal: [i32; 2]
+    pub par: u32
+    pub explored: u64
+    /// One byte per move: `kind * 4 + dir_index`, where dir_index indexes [[DIRS]].
+    pub moves: Vec<u8>
+}
+
+pub struct Solution {
+    pub par: u32
+    pub explored: u64
+    pub moves: Vec<u8>
+}
+
+// ---- the action set --------------------------------------------------------------------
+
+pub fn action_at(i: u64) -> u8 {
+    i.to_u8()
+}
+
+fn action_kind(action: u8) -> u8 {
+    action / 4u8
+}
+
+fn action_dir(action: u8) -> u8 {
+    let idx: u64 = (action % 4u8).to_u64()
+    DIRS[idx]
+}
+
+/// The input word for tick `k` of `action`. The whole action is one held direction; a dash action
+/// also presses dash on its first tick, which is all the engine needs.
+pub fn action_word(action: u8, k: u64) -> u32 {
+    let dash: bool = action_kind(action) == ACTION_DASH && k == 0u64
+    ichor.input.pack(action_dir(action), 0u16, false, dash, false, false)
+}
+
+/// The step a given action takes, as a unit vector, for drawing a hint.
+pub fn action_vector(action: u8) -> (i32, i32) {
+    match action_dir(action) {
+        1u8 => (0, -1),
+        3u8 => (1, 0),
+        5u8 => (0, 1),
+        7u8 => (-1, 0),
+        _ => (0, 0),
+    }
+}
+
+pub fn step(a: ichor.arena.Arena, action: u8) -> ichor.arena.Arena {
+    let w: ichor.arena.Arena = ichor.arena.Arena.fork(a)
+    let k: u64 = 0u64
+    while k < ACTION_TICKS {
+        ichor.arena.tick(mut w, action_word(action, k))
+        k += 1u64
+    }
+    move w
+}
+
+pub fn start(level: Level) -> ichor.arena.Arena {
+    ichor.arena.start_puzzle(level.seed, level.walls, level.wall_n, level.spawn)
+}
+
+pub fn arrived(level: Level, a: ichor.arena.Arena) -> bool {
+    let (x, y) = ichor.arena.position(a, ichor.arena.human_handle(a).slot.to_u64())
+    let gx: i32 = level.goal[0u64] * ichor.math.SUB + ichor.math.SUB / 2
+    let gy: i32 = level.goal[1u64] * ichor.math.SUB + ichor.math.SUB / 2
+    return ichor.math.dist2(x - gx, y - gy) <= GOAL_R.to_i64() * GOAL_R.to_i64()
+}
+
+/// Replays a move list from the level's opening state. Returns the world and whether it arrived.
+pub fn play(level: Level, moves: [u8]) -> (ichor.arena.Arena, bool) {
+    let a: ichor.arena.Arena = start(level)
+    let i: u64 = 0u64
+    while i < moves.len() {
+        a = step(a, moves[i])
+        i += 1u64
+    }
+    (a, arrived(level, a))
+}
+
+// ---- the search -------------------------------------------------------------------------
+
+/// Open-addressed set of state fingerprints with the exact kinematic tuple beside each one, so a
+/// collision in the 64-bit fingerprint costs a comparison rather than a wrong par.
+struct Seen {
+    keys: Vec<u64>
+    at: Vec<u32>
+    px: Vec<i32>
+    py: Vec<i32>
+    vx: Vec<i32>
+    vy: Vec<i32>
+    dash: Vec<i32>
+    mask: u64
+}
+
+const EMPTY: u64 = 0xffff_ffff_ffff_ffffu64
+
+fn Seen.new(node_cap: u64) -> Seen {
+    let size: u64 = 1u64
+    while size < node_cap * 2u64 {
+        size = size * 2u64
+    }
+    let n: u64 = size
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    let at: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        keys.push(EMPTY)
+        at.push(0u32)
+        i += 1u64
+    }
+    Seen {
+        keys: keys
+        at: at
+        px: Vec.with_capacity<i32>(node_cap)
+        py: Vec.with_capacity<i32>(node_cap)
+        vx: Vec.with_capacity<i32>(node_cap)
+        vy: Vec.with_capacity<i32>(node_cap)
+        dash: Vec.with_capacity<i32>(node_cap)
+        mask: n - 1u64
+    }
+}
+
+fn Seen.slot(s: Seen, key: u64) -> u64 {
+    let k: u64 = key & s.mask
+    let i: u64 = 0u64
+    while i <= s.mask {
+        let probe: u64 = (k + i + i * i) & s.mask
+        if s.keys[probe] == EMPTY || s.keys[probe] == key { return probe }
+        i += 1u64
+    }
+    return k
+}
+
+fn Seen.holds(s: Seen, key: u64) -> bool {
+    let probe: u64 = Seen.slot(s, key)
+    return s.keys[probe] != EMPTY
+}
+
+fn Seen.insert(mut s: Seen, key: u64, node: u32, px: i32, py: i32, vx: i32, vy: i32, dash: i32) {
+    let probe: u64 = Seen.slot(s, key)
+    s.keys[probe] = key
+    s.at[probe] = node
+    s.px.push(px)
+    s.py.push(py)
+    s.vx.push(vx)
+    s.vy.push(vy)
+    s.dash.push(dash)
+}
+
+/// The exact state at an action boundary, as the search compares it: where the body is, how fast it
+/// is going, and whether a dash is still charging. Everything else in a puzzle world is constant.
+fn state_of(a: ichor.arena.Arena) -> (i32, i32, i32, i32, i32) {
+    let i: u64 = ichor.arena.human_handle(a).slot.to_u64()
+    let (px, py) = ichor.arena.position(a, i)
+    let (vx, vy) = ichor.arena.velocity(a, i)
+    (px, py, vx, vy, ichor.arena.dash_ready(a, i))
+}
+
+fn fingerprint(px: i32, py: i32, vx: i32, vy: i32, dash: i32) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_u32_le(px.to_u32())
+    b.push_u32_le(py.to_u32())
+    b.push_u32_le(vx.to_u32())
+    b.push_u32_le(vy.to_u32())
+    b.push_u32_le(dash.to_u32())
+    let h: [u8; 32] = std.hash.blake3(b.view_of())
+    let key: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        key = key | h[i].to_u64() << (i * 8u64).to_u32()
+        i += 1u64
+    }
+    // EMPTY is reserved for "no entry", so the one fingerprint that collides with it moves up one.
+    if key == EMPTY { 0u64 } else { key }
+}
+
+/// Breadth-first search over the action graph: the first arrival is the shortest, so par is proved
+/// rather than estimated. Returns `None` when the level is unsolvable or the budget runs out — the
+/// two are reported apart by [[check]], which is why the level carries its explored count.
+pub fn solve(level: Level, budget: u64) -> Option<Solution> {
+    let a0: ichor.arena.Arena = start(level)
+    if arrived(level, a0) { return Option.Some(Solution { par: 0u32, explored: 1u64, moves: [] }) }
+
+    // Node 0 is the opening state. Each node keeps its parent and the action that got there, so a
+    // path is rebuilt by walking back — no per-node arena is kept, which is what makes a budget of
+    // tens of thousands of states fit in a few megabytes.
+    let parent: Vec<u32> = [0u32]
+    let via: Vec<u8> = [0u8]
+    let depth: Vec<u16> = [0u16]
+    let seen: Seen = Seen.new(budget)
+    let (px, py, vx, vy, dash) = state_of(a0)
+    Seen.insert(mut seen, fingerprint(px, py, vx, vy, dash), 0u32, px, py, vx, vy, dash)
+
+    let head: u64 = 0u64
+    let expanded: u64 = 1u64
+    let found: u64 = 0xffff_ffff_ffff_ffffu64
+    let hit_action: u8 = 0u8
+    // Depth 0's arena is the start state; every expansion replays one path from it, which is one
+    // `ACTION_TICKS`-tick run per move plus the action being tried — the cost a proof is allowed.
+    while head < parent.len() && parent.len() < budget {
+        let d: u64 = depth[head].to_u64()
+        if d.to_u32() >= PAR_CAP { break }
+        let a: ichor.arena.Arena = arena_at(level, a0, parent.view_of(), via.view_of(), head)
+        let act: u64 = 0u64
+        while act < ACTIONS {
+            let a1: ichor.arena.Arena = step(a, action_at(act))
+            if arrived(level, a1) {
+                found = head
+                hit_action = action_at(act)
+                act = ACTIONS
+            } else {
+                let (px1, py1, vx1, vy1, dash1) = state_of(a1)
+                let key: u64 = fingerprint(px1, py1, vx1, vy1, dash1)
+                if !Seen.holds(seen, key) {
+                    let node: u32 = parent.len().to_u32()
+                    parent.push(head.to_u32())
+                    via.push(action_at(act))
+                    depth.push((d + 1u64).to_u16())
+                    Seen.insert(mut seen, key, node, px1, py1, vx1, vy1, dash1)
+                }
+                act += 1u64
+            }
+        }
+        if found != 0xffff_ffff_ffff_ffffu64 { break }
+        head += 1u64
+    }
+    let _ = expanded
+
+    if found == 0xffff_ffff_ffff_ffffu64 {
+        return Option.None
+    }
+    let par: u32 = depth[head].to_u32() + 1u32
+    let moves: Vec<u8> = path_of(parent.view_of(), via.view_of(), head)
+    moves.push(hit_action)
+    Option.Some(Solution { par: par, explored: parent.len(), moves: moves })
+}
+
+/// The arena after replaying node `n`'s path from the opening state.
+fn arena_at(level: Level, a0: ichor.arena.Arena, parent: [u32], via: [u8], n: u64) -> ichor.arena.Arena {
+    let moves: Vec<u8> = path_of(parent, via, n)
+    let a: ichor.arena.Arena = ichor.arena.Arena.fork(a0)
+    let i: u64 = 0u64
+    while i < moves.len() {
+        a = step(a, moves[i])
+        i += 1u64
+    }
+    a
+}
+
+fn path_of(parent: [u32], via: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cur: u64 = n
+    while cur > 0u64 {
+        out.push(via[cur])
+        cur = parent[cur].to_u64()
+    }
+    // Walked backwards from the goal node to the root; reverse in place.
+    let left: u64 = 0u64
+    let right: u64 = if out.len() == 0u64 { 0u64 } else { out.len() - 1u64 }
+    while left < right {
+        let t: u8 = out[right]
+        out[right] = out[left]
+        out[left] = t
+        left += 1u64
+        right -= 1u64
+    }
+    out
+}
+
+// ---- generation -------------------------------------------------------------------------
+
+fn free_cell(walls: [[i32; 4]; 12], n: u64, cx: i32, cy: i32) -> bool {
+    let x: i32 = cx * ichor.math.SUB + ichor.math.SUB / 2
+    let y: i32 = cy * ichor.math.SUB + ichor.math.SUB / 2
+    return !ichor.arena.circle_hits_table(walls, n, x, y, ichor.arena.PLAYER_R + ichor.math.SUB / 2)
+}
+
+fn build(seed: u64, spawn: [i32; 2], goal: [i32; 2], par: u32, explored: u64, moves: Vec<u8>, walls: [[i32; 4]; 12], wall_n: u64) -> Level {
+    Level {
+        seed: seed
+        walls: walls
+        wall_n: wall_n
+        spawn: spawn
+        goal: goal
+        par: par
+        explored: explored
+        moves: moves.clone()
+    }
+}
+
+/// One candidate layout: a handful of blocks scattered off the spawn and the goal. Deterministic
+/// from `seed`, so a level ID is a seed and the layout is reproducible without shipping it.
+fn layout(mut s: ichor.rng.Stream, wall_n: u64) -> [[i32; 4]; 12] {
+    let walls: [[i32; 4]; 12] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+        [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+    let i: u64 = 0u64
+    while i < wall_n {
+        let w: i32 = 2i32 + ichor.rng.Stream.below(mut s, 4u32).to_i32()
+        let h: i32 = 1i32 + ichor.rng.Stream.below(mut s, 3u32).to_i32()
+        let x: i32 = 3i32 + ichor.rng.Stream.below(mut s, 40u32).to_i32()
+        let y: i32 = 3i32 + ichor.rng.Stream.below(mut s, 21u32).to_i32()
+        walls[i] = [x, y, w, h]
+        i += 1u64
+    }
+    walls
+}
+
+/// Generates candidates until one is provably solvable, at a par worth playing. A candidate is
+/// discarded — not weakened — when the search cannot prove it inside [[NODE_BUDGET]].
+pub fn gen(seed: u64) -> Option<Level> {
+    let attempt: u64 = 0u64
+    while attempt < 48u64 {
+        let s: ichor.rng.Stream = ichor.rng.Stream.new(seed * 64u64 + attempt)
+        // Spawn and goal are a stride apart, not a world apart: with an eight-tick action a body
+        // covers two to three cells, so a par worth proving is five to eight moves, not thirty.
+        let spawn: [i32; 2] = [
+            3i32 + ichor.rng.Stream.below(mut s, 18u32).to_i32(),
+            3i32 + ichor.rng.Stream.below(mut s, 21u32).to_i32(),
+        ]
+        let span: i32 = 9i32 + ichor.rng.Stream.below(mut s, 13u32).to_i32()
+        let dx: i32 = 2i32 + ichor.rng.Stream.below(mut s, (span - 1i32).to_u32()).to_i32()
+        let dy: i32 = span - dx
+        let signed: bool = ichor.rng.Stream.below(mut s, 2u32) == 0u32
+        let goal: [i32; 2] = [
+            if signed { spawn[0u64] + dx } else { spawn[0u64] - dx },
+            if signed { spawn[1u64] - dy } else { spawn[1u64] + dy },
+        ]
+        attempt += 1u64
+        if goal[0u64] < 1i32 || goal[0u64] >= ichor.arena.W_CELLS - 1i32 { continue }
+        if goal[1u64] < 1i32 || goal[1u64] >= ichor.arena.H_CELLS - 1i32 { continue }
+        // One barrier across the route with a gap in it, plus two loose blocks: the gap is what
+        // makes the par depend on finding a way round rather than on how far apart the two cells are.
+        let walls: [[i32; 4]; 12] = layout(mut s, 2u64)
+        let mx: i32 = (spawn[0u64] + goal[0u64]) / 2i32
+        let my: i32 = (spawn[1u64] + goal[1u64]) / 2i32
+        let gap: i32 = 3i32 + ichor.rng.Stream.below(mut s, 5u32).to_i32()
+        let vertical: bool = ichor.rng.Stream.below(mut s, 2u32) == 0u32
+        walls[2u64] = if vertical { [mx, my - 5i32 - gap, 1, 5] } else { [mx - 5i32 - gap, my, 5, 1] }
+        walls[3u64] = if vertical { [mx, my + gap, 1, 5] } else { [mx + gap, my, 5, 1] }
+        let wall_n: u64 = 4u64
+        if !free_cell(walls, wall_n, spawn[0u64], spawn[1u64]) { continue }
+        if !free_cell(walls, wall_n, goal[0u64], goal[1u64]) { continue }
+        let draft: Level = build(seed, spawn, goal, 0u32, 0u64, [], walls, wall_n)
+        match solve(draft, NODE_BUDGET) {
+            .Some(sol) => {
+                if sol.par < PAR_FLOOR { continue }
+                return Option.Some(build(seed, spawn, goal, sol.par, sol.explored, sol.moves, walls, wall_n))
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+// ---- the proof -------------------------------------------------------------------------
+
+/// Re-derives everything a level claims. `ok` means: the solver finds the same par inside the
+/// budget, and the stored move list reaches the goal in exactly that many moves.
+pub struct Proof {
+    pub ok: bool
+    pub par: u32
+    pub explored: u64
+    pub replay_par: u32
+    pub reason: str
+}
+
+pub fn check(level: Level) -> Proof {
+    let (_, won) = play(level, level.moves.view_of())
+    let replay_par: u32 = level.moves.len().to_u32()
+    match solve(level, NODE_BUDGET) {
+        .None => Proof {
+            ok: false
+            par: level.par
+            explored: level.explored
+            replay_par: replay_par
+            reason: "the solver could not prove this level solvable inside the budget",
+        },
+        .Some(sol) => {
+            if !won {
+                return Proof { ok: false, par: sol.par, explored: sol.explored, replay_par: replay_par, reason: "the stored moves do not reach the goal" }
+            }
+            if sol.par != level.par {
+                return Proof { ok: false, par: sol.par, explored: sol.explored, replay_par: replay_par, reason: "the stored par is not the par the search proves" }
+            }
+            if replay_par != sol.par {
+                return Proof { ok: false, par: sol.par, explored: sol.explored, replay_par: replay_par, reason: "the stored solution is not the shortest: it is longer than par" }
+            }
+            Proof { ok: true, par: sol.par, explored: sol.explored, replay_par: replay_par, reason: "proved: the search and the stored solution agree on par, and the moves reach the goal" }
+        },
+    }
+}
+
+/// A level whose walls changed is a different puzzle, and its stored proof must stop passing. This
+/// is the check the tamper test relies on: same par, one block moved.
+pub fn same_layout(a: Level, b: Level) -> bool {
+    if a.wall_n != b.wall_n { return false }
+    let i: u64 = 0u64
+    while i < a.wall_n {
+        let p: [i32; 4] = a.walls[i]
+        let q: [i32; 4] = b.walls[i]
+        if p[0u64] != q[0u64] || p[1u64] != q[1u64] || p[2u64] != q[2u64] || p[3u64] != q[3u64] { return false }
+        i += 1u64
+    }
+    a.spawn[0u64] == b.spawn[0u64] && a.spawn[1u64] == b.spawn[1u64] && a.goal[0u64] == b.goal[0u64] && a.goal[1u64] == b.goal[1u64]
+}
+
+// ---- the artifact -----------------------------------------------------------------------
+
+/// `ICHOR-PU` + header + walls + moves + BLAKE3. Levels ship as these, so a shipped set is data that
+/// can be checked without re-running the generator.
+pub fn encode(level: Level) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_BYTES + level.wall_n * 16u64 + level.moves.len() + 32u64)
+    b.push_bytes(MAGIC)
+    b.push_u32_le(VERSION)
+    b.push_u64_le(level.seed)
+    b.push_u32_le(level.par)
+    b.push_u64_le(level.explored)
+    b.push_u32_le(level.wall_n.to_u32())
+    b.push_u32_le(level.spawn[0u64].to_u32())
+    b.push_u32_le(level.spawn[1u64].to_u32())
+    b.push_u32_le(level.goal[0u64].to_u32())
+    b.push_u32_le(level.goal[1u64].to_u32())
+    b.push_u64_le(level.moves.len())
+    b.push_u64_le(0u64)
+    let i: u64 = 0u64
+    while i < level.wall_n {
+        let w: [i32; 4] = level.walls[i]
+        b.push_u32_le(w[0u64].to_u32())
+        b.push_u32_le(w[1u64].to_u32())
+        b.push_u32_le(w[2u64].to_u32())
+        b.push_u32_le(w[3u64].to_u32())
+        i += 1u64
+    }
+    b.push_bytes(level.moves.view_of())
+    let trailer: [u8; 32] = std.hash.blake3(b.view_of())
+    b.push_bytes(trailer)
+    b.into_vec()
+}
+
+pub fn decode(bytes: [u8]) -> Option<Level> {
+    if bytes.len() < HEADER_BYTES + 32u64 { return Option.None }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bytes[i] != MAGIC[i] { return Option.None }
+        i += 1u64
+    }
+    let body_end: u64 = bytes.len() - 32u64
+    let want: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let j: u64 = 0u64
+    while j < 32u64 {
+        if want[j] != bytes[body_end + j] { return Option.None }
+        j += 1u64
+    }
+    let seed: u64 = u64_at(bytes, 12u64)
+    let par: u32 = u32_at(bytes, 20u64)
+    let explored: u64 = u64_at(bytes, 24u64)
+    let wall_n: u64 = u32_at(bytes, 32u64).to_u64()
+    let spawn: [i32; 2] = [u32_at(bytes, 36u64).to_i32(), u32_at(bytes, 40u64).to_i32()]
+    let goal: [i32; 2] = [u32_at(bytes, 44u64).to_i32(), u32_at(bytes, 48u64).to_i32()]
+    let move_n: u64 = u64_at(bytes, 52u64)
+    if wall_n > 12u64 { return Option.None }
+    if HEADER_BYTES + wall_n * 16u64 + move_n != body_end { return Option.None }
+    let walls: [[i32; 4]; 12] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+        [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+    let k: u64 = 0u64
+    while k < wall_n {
+        let at: u64 = HEADER_BYTES + k * 16u64
+        walls[k] = [u32_at(bytes, at).to_i32(), u32_at(bytes, at + 4u64).to_i32(),
+            u32_at(bytes, at + 8u64).to_i32(), u32_at(bytes, at + 12u64).to_i32()]
+        k += 1u64
+    }
+    let moves: Vec<u8> = Vec.with_capacity<u8>(move_n)
+    let m: u64 = 0u64
+    while m < move_n {
+        moves.push(bytes[HEADER_BYTES + wall_n * 16u64 + m])
+        m += 1u64
+    }
+    Option.Some(Level {
+        seed: seed
+        walls: walls
+        wall_n: wall_n
+        spawn: spawn
+        goal: goal
+        par: par
+        explored: explored
+        moves: moves,
+    })
+}
+
+fn u32_at(b: [u8], off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v = v | b[off + i].to_u32() << (i * 8u64).to_u32()
+        i += 1u64
+    }
+    v
+}
+
+fn u64_at(b: [u8], off: u64) -> u64 {
+    u32_at(b, off).to_u64() | (u32_at(b, off + 4u64).to_u64() << 32u64)
+}

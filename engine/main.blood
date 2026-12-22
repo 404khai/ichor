@@ -4,6 +4,10 @@
 /// ichor selftest [--seed N] [--ticks N]      the invariant, end to end
 /// ichor run [--seed N] [--ticks N] [--record PATH] [--scripted]
 /// ichor verify PATH                          re-simulate a replay, name any divergence
+/// ichor puzzle gen --seed N [--out PATH]     generate a level and prove it, then write it
+/// ichor puzzle check PATH                    re-prove a shipped level against its own artifact
+/// ichor puzzle batch --seeds N [--from K]    the par distribution over N seeds
+/// ichor puzzle bake --seeds N [--out PATH]   bake proven levels into a Blood source file
 /// ```
 namespace ichor
 
@@ -49,6 +53,207 @@ priv fn str_arg(args: Vec<str>, flag: str) -> str {
     ""
 }
 
+fn nil_level() -> ichor.puzzle.Level {
+    ichor.puzzle.Level {
+        seed: 0u64
+        walls: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+            [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+        wall_n: 0u64
+        spawn: [0, 0]
+        goal: [0, 0]
+        par: 0u32
+        explored: 0u64
+        moves: []
+    }
+}
+
+fn num_text(v: u64) -> str {
+    let t: str = ""
+    std.text.push_u64(mut t, v)
+    t
+}
+
+/// `gen` proves a level before writing it; `check` re-proves one against its artifact; `batch` runs
+/// the generator over a range of seeds so the par distribution can be seen rather than assumed.
+fn puzzle_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sub: str = if args.len() > 1u64 { args[1u64].clone() } else { "batch".clone() }
+    if sub == "gen" {
+        let seed: u64 = arg_of(args, "--seed", 1u64)
+        let out: str = str_arg(args, "--out")
+        match ichor.puzzle.gen(seed) {
+            .None => writeln("no proven level for that seed inside the budget")?,
+            .Some(level) => {
+                let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+                let line: str = "seed "
+                line.push(num_text(seed))
+                line.push(" · par ")
+                line.push(num_text(level.par.to_u64()))
+                line.push(" · explored ")
+                line.push(num_text(level.explored))
+                line.push(" · ")
+                line.push(proof.reason.clone())
+                writeln(line)?
+                if out.len() > 0u64 {
+                    let _ = try std.sys.Fs.write(out, ichor.puzzle.encode(level))
+                    writeln("wrote the level artifact")?
+                }
+            },
+        }
+    } else if sub == "bake" {
+        let count: u64 = arg_of(args, "--seeds", 12u64)
+        let out: str = if str_arg(args, "--out").len() > 0u64 { str_arg(args, "--out") } else { "engine/levels.blood".clone() }
+        let blob: Vec<u8> = []
+        let starts: Vec<u32> = []
+        let explored: Vec<u32> = []
+        let pars: str = ""
+        let i: u64 = 0u64
+        while i < count {
+            match ichor.puzzle.gen(i + 1u64) {
+                .None => (),
+                .Some(level) => {
+                    let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+                    if proof.ok {
+                        starts.push(blob.len().to_u32())
+                        explored.push(level.explored.to_u32())
+                        let bytes: Vec<u8> = ichor.puzzle.encode(level)
+                        blob.push_bytes(bytes.view_of())
+                        pars.push(num_text(level.par.to_u64()))
+                        pars.push(" ")
+                    }
+                },
+            }
+            i += 1u64
+        }
+        starts.push(blob.len().to_u32())
+        let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blob.len() * 4u64 + 4096u64)
+        src.push_str("namespace ichor.puzzle_levels\n\n")
+        src.push_str("// Shipped levels, each one proved by the solver before it was written here.\n")
+        src.push_str("// Regenerate with `ichor puzzle bake --seeds ")
+        src.push_u64(count)
+        src.push_str("`. Pars: ")
+        src.push_str(pars.clone())
+        src.push_str("\n\n")
+        src.push_str("pub const COUNT: u64 = ")
+        src.push_u64(starts.len() - 1u64)
+        src.push_str("\n\npub const PARS: [u32; ")
+        src.push_u64(starts.len() - 1u64)
+        src.push_str("] = [")
+        let q: u64 = 0u64
+        while q + 1u64 < starts.len() {
+            if q > 0u64 { src.push_str(", ") }
+            let slice: [u8] = blob.view_of()[starts[q].to_u64()..starts[q + 1u64].to_u64()]
+            let back: ichor.puzzle.Level = ichor.puzzle.decode(slice) ?? nil_level()
+            src.push_u64(back.par.to_u64())
+            q += 1u64
+        }
+        src.push_str("]\n\npub const EXPLORED: [u32; ")
+        src.push_u64(explored.len())
+        src.push_str("] = [")
+        let e: u64 = 0u64
+        while e < explored.len() {
+            if e > 0u64 { src.push_str(", ") }
+            src.push_u64(explored[e].to_u64())
+            e += 1u64
+        }
+        src.push_str("]\n\npub const STARTS: [u32; ")
+        src.push_u64(starts.len())
+        src.push_str("] = [")
+        let r: u64 = 0u64
+        while r < starts.len() {
+            if r > 0u64 { src.push_str(", ") }
+            src.push_u64(starts[r].to_u64())
+            r += 1u64
+        }
+        src.push_str("]\n\npub const BLOB: [u8; ")
+        src.push_u64(blob.len())
+        src.push_str("] = [\n")
+        let k: u64 = 0u64
+        while k < blob.len() {
+            if k % 16u64 == 0u64 { src.push_str("    ") }
+            src.push_u64(blob[k].to_u64())
+            src.push_str(",")
+            if k % 16u64 == 15u64 { src.push_str("\n") }
+            k += 1u64
+        }
+        src.push_str("]\n\npub fn level(i: u64) -> Option<ichor.puzzle.Level> {\n")
+        src.push_str("    if i >= COUNT { return Option.None }\n")
+        src.push_str("    ichor.puzzle.decode(BLOB[STARTS[i].to_u64()..STARTS[i + 1u64].to_u64()])\n")
+        src.push_str("}\n")
+        let _ = try std.sys.Fs.write(out, src.into_vec())
+        writeln("baked levels written")?
+    } else if sub == "check" {
+        let path: str = str_arg(args, "--file")
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        match ichor.puzzle.decode(bytes.view_of()) {
+            .None => {
+                writeln("not a level artifact")?
+                return
+            },
+            .Some(level) => {
+                let t0: u64 = std.sys.Clock.now()
+                let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+                let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+                let line: str = if proof.ok { "proved  " } else { "BROKEN  " }
+                line.push(path)
+                line.push("\n  par ")
+                line.push(num_text(proof.par.to_u64()))
+                line.push(" · solution ")
+                line.push(num_text(proof.replay_par.to_u64()))
+                line.push(" moves · ")
+                line.push(num_text(proof.explored))
+                line.push(" states explored · ")
+                line.push(num_text(ms))
+                line.push(" ms\n  ")
+                line.push(proof.reason.clone())
+                writeln(line)?
+            },
+        }
+    } else {
+        let seeds: u64 = arg_of(args, "--seeds", 20u64)
+        let from: u64 = arg_of(args, "--from", 1u64)
+        let pars: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < seeds {
+            match ichor.puzzle.gen(from + i) {
+                .None => (),
+                .Some(level) => {
+                    let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+                    if proof.ok { pars.push(level.par.to_u64()) }
+                },
+            }
+            i += 1u64
+        }
+        let hist: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let sum: u64 = 0u64
+        let k: u64 = 0u64
+        while k < pars.len() {
+            let p: u64 = pars[k]
+            if p < 16u64 { hist[p] = hist[p] + 1u64 }
+            sum += p
+            k += 1u64
+        }
+        let out: str = "proved "
+        out.push(num_text(pars.len()))
+        out.push(" of ")
+        out.push(num_text(seeds))
+        out.push(" seeds · mean par ")
+        out.push(num_text(if pars.len() == 0u64 { 0u64 } else { sum / pars.len() }))
+        out.push("\n  par: ")
+        let j: u64 = 1u64
+        while j < 16u64 {
+            if hist[j] > 0u64 {
+                out.push(num_text(j))
+                out.push("→")
+                out.push(num_text(hist[j]))
+                out.push("  ")
+            }
+            j += 1u64
+        }
+        writeln(out)?
+    }
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, ichor.replay.Bad } {
     let args: Vec<str> = std.os.args()
     let verb: str = if args.len() == 0u64 { "selftest" } else { args[0u64] }
@@ -60,8 +265,10 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, ichor.replay.Bad }
         frame_cmd(args)?
     } else if verb == "verify" {
         verify_cmd(args)?
+    } else if verb == "puzzle" {
+        puzzle_cmd(args)?
     } else {
-        writeln("ichor: unknown verb; try selftest | run | verify")?
+        writeln("ichor: unknown verb; try selftest | run | verify | puzzle")?
     }
 }
 

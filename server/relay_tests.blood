@@ -78,6 +78,7 @@ test "every route answers with a status line" {
         js: page.clone(),
         duel: page.clone(),
         board: page.clone(),
+        puzzle: page.clone(),
         proof: page.clone(),
         wasm: page,
     }
@@ -323,6 +324,7 @@ fn stub_assets() -> ichor.relay.Assets {
         js: page.clone(),
         duel: page.clone(),
         board: page.clone(),
+        puzzle: page.clone(),
         proof: page.clone(),
         wasm: page,
     }

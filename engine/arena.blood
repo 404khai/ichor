@@ -96,8 +96,59 @@ pub struct Arena {
     pickup_timer: i32
     shots_fired: u32
     hits: u32
-    /// `0` = solo (slot 1 is a bot), `1` = duel (slot 1 takes a second tape).
+    /// `0` = solo (slot 1 is a bot), `1` = duel (slot 1 takes a second tape), `2` = puzzle (one
+    /// body, no bots, no pickups: the tick is unchanged, only what it is given differs).
     duel: u8
+    /// The walls this world collides with: [[[WALLS]]] unless a level set its own.
+    walls: [[i32; 4]; 12]
+    wall_n: u64
+}
+
+/// An independent copy of a world. The tick is untouched; this exists so a solver can branch one
+/// state into several actions without keeping a copy per node in the queue.
+pub fn Arena.fork(a: Arena) -> Arena {
+    Arena {
+        slots: ichor.ecs.Slots.fork(a.slots)
+        kind: a.kind.clone()
+        team: a.team.clone()
+        px: a.px.clone()
+        py: a.py.clone()
+        vx: a.vx.clone()
+        vy: a.vy.clone()
+        aimx: a.aimx.clone()
+        aimy: a.aimy.clone()
+        hp: a.hp.clone()
+        shield: a.shield.clone()
+        weapon: a.weapon.clone()
+        cooldown: a.cooldown.clone()
+        ammo: a.ammo.clone()
+        ai_state: a.ai_state.clone()
+        ai_timer: a.ai_timer.clone()
+        ai_strafe: a.ai_strafe.clone()
+        target: a.target.clone()
+        target_gen: a.target_gen.clone()
+        dash_cd: a.dash_cd.clone()
+        dash_t: a.dash_t.clone()
+        shield_cd: a.shield_cd.clone()
+        prev_swap: a.prev_swap.clone()
+        ttl: a.ttl.clone()
+        owner: a.owner.clone()
+        owner_gen: a.owner_gen.clone()
+        dmg: a.dmg.clone()
+        respawn: a.respawn.clone()
+        pickup_kind: a.pickup_kind.clone()
+        scores: a.scores.clone()
+        rng: a.rng
+        tick: a.tick
+        seq: a.seq
+        human: a.human
+        pickup_timer: a.pickup_timer
+        shots_fired: a.shots_fired
+        hits: a.hits
+        duel: a.duel
+        walls: a.walls
+        wall_n: a.wall_n
+    }
 }
 
 pub fn Arena.new(seed: u64) -> Arena {
@@ -140,6 +191,8 @@ pub fn Arena.new(seed: u64) -> Arena {
         shots_fired: 0u32
         hits: 0u32
         duel: 0u8
+        walls: WALLS
+        wall_n: 12u64
     }
 }
 
@@ -309,8 +362,56 @@ pub fn kill_slot(mut a: Arena, i: u64) {
 // ---- geometry --------------------------------------------------------------------------
 
 pub fn wall_rect(k: u64) -> (i32, i32, i32, i32) {
-    let w: [i32; 4] = WALLS[k]
+    rect_of(WALLS, k)
+}
+
+/// The same, for a table a level supplied rather than the shipped one.
+pub fn rect_of(walls: [[i32; 4]; 12], k: u64) -> (i32, i32, i32, i32) {
+    let w: [i32; 4] = walls[k]
     (w[0] * ichor.math.SUB, w[1] * ichor.math.SUB, w[2] * ichor.math.SUB, w[3] * ichor.math.SUB)
+}
+
+/// The table and count this arena collides with.
+pub fn Arena.walls_of(a: Arena) -> ([[i32; 4]; 12], u64) {
+    (a.walls, a.wall_n)
+}
+
+pub fn hits_wall(walls: [[i32; 4]; 12], n: u64, x: i32, y: i32) -> bool {
+    let k: u64 = 0u64
+    while k < n {
+        let (wx, wy, ww, wh) = rect_of(walls, k)
+        if x >= wx && x < wx + ww && y >= wy && y < wy + wh { return true }
+        k += 1u64
+    }
+    false
+}
+
+pub fn circle_hits_table(walls: [[i32; 4]; 12], n: u64, x: i32, y: i32, r: i32) -> bool {
+    let k: u64 = 0u64
+    while k < n {
+        let (wx, wy, ww, wh) = rect_of(walls, k)
+        let cx: i32 = ichor.math.clamp(x, wx, wx + ww)
+        let cy: i32 = ichor.math.clamp(y, wy, wy + wh)
+        if ichor.math.dist2(x - cx, y - cy) <= r.to_i64() * r.to_i64() { return true }
+        k += 1u64
+    }
+    false
+}
+
+/// The bot's line-of-sight probe against a supplied table: same arithmetic as
+/// [[segment_hits_wall]], so a level's walls change only what is hit, never how it is sampled.
+pub fn table_hits_line(walls: [[i32; 4]; 12], n: u64, x0: i32, y0: i32, x1: i32, y1: i32, step: i32) -> bool {
+    let dx: i32 = x1 - x0
+    let dy: i32 = y1 - y0
+    let steps: i32 = ichor.math.max(ichor.math.abs(dx), ichor.math.abs(dy)) / step + 1
+    let i: i32 = 0
+    while i <= steps {
+        let x: i32 = x0 + dx * i / steps
+        let y: i32 = y0 + dy * i / steps
+        if hits_wall(walls, n, x, y) { return true }
+        i += 1
+    }
+    false
 }
 
 pub fn wall_count() -> u64 {

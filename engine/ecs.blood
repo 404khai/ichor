@@ -36,6 +36,16 @@ pub struct Slots {
     live: u64
 }
 
+/// An independent copy: used when a search needs one world to branch into several.
+pub fn Slots.fork(s: Slots) -> Slots {
+    Slots {
+        gen: s.gen.clone()
+        alive: s.alive.clone()
+        free: s.free.clone()
+        live: s.live
+    }
+}
+
 pub fn Slots.new() -> Slots {
     Slots { gen: [], alive: [], free: [], live: 0u64 }
 }

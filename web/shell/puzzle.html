@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ichor — puzzles with a proof</title>
+<style>
+  :root { color-scheme: dark; --ink: #dbe6ff; --dim: #7f8db3; --line: #1d2740; --glow: #5fd8ff; --good: #a9f6cf }
+  * { box-sizing: border-box }
+  body {
+    margin: 0; min-height: 100vh; display: flex; justify-content: center;
+    background: radial-gradient(circle at 50% 0%, #101a30 0%, #05070f 65%);
+    color: var(--ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .shell { width: min(96vw, 1000px); display: grid; gap: 12px; padding: 24px 0 40px }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+  .brand { font-size: 15px; letter-spacing: 0.3em; text-transform: uppercase }
+  .brand b { color: var(--glow); font-weight: 600 }
+  .meta { color: var(--dim); font-size: 11px; text-align: right }
+  .lede { color: var(--dim); font-size: 12px; max-width: 68ch; margin: 0 }
+  .lede b { color: var(--ink); font-weight: 600 }
+  .stage { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #05070f }
+  canvas { display: block; width: 100%; height: auto; aspect-ratio: 16/9; image-rendering: pixelated }
+  .levels { display: flex; gap: 6px; flex-wrap: wrap }
+  .levels button {
+    background: #0c1424; color: var(--dim); border: 1px solid #22304f; border-bottom-width: 2px;
+    border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .levels button:hover { border-color: #3f5f95; color: var(--ink) }
+  .levels button.on { border-color: var(--glow); color: var(--glow) }
+  .levels button .p { color: #6f7fa6; margin-left: 4px }
+  .bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px }
+  .moves { color: var(--ink); font-variant-numeric: tabular-nums }
+  .moves b { color: var(--glow); font-weight: 600 }
+  .proof { color: var(--dim); font-size: 11px; margin: 0 }
+  .proof code { color: #9fb2d8 }
+  button.act {
+    background: #12233d; color: var(--ink); border: 1px solid #33517f; border-bottom-width: 2px;
+    border-radius: 6px; padding: 4px 11px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  button.act:hover { border-color: #4d78b8 }
+  button.act[aria-pressed="true"] { border-color: var(--glow); color: var(--glow) }
+  .pads { display: grid; grid-template-columns: repeat(3, 34px); gap: 4px; align-items: center }
+  .pads button {
+    width: 34px; height: 30px; background: #0c1424; color: var(--ink); border: 1px solid #2a3752;
+    border-bottom-width: 2px; border-radius: 6px; font: inherit; cursor: pointer;
+  }
+  .pads button:hover { border-color: #4d78b8 }
+  .pads .dash { color: var(--glow) }
+  .win {
+    border: 1px solid #2a6a4f; border-radius: 8px; padding: 8px 10px; background: #06120d;
+    color: var(--good); font-size: 12px;
+  }
+  .win[hidden] { display: none }
+  .foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--dim); font-size: 11px }
+  a { color: #8fb8ff; text-decoration: none }
+  a:hover { text-decoration: underline }
+  kbd { border: 1px solid #2a3752; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: #0c1424; font: inherit; font-size: 11px }
+  #error { color: #ff9d9d; white-space: pre-wrap; font-size: 12px }
+</style>
+<div class="shell">
+  <div class="top">
+    <div class="brand"><b>Ichor</b> · puzzles</div>
+    <div class="meta" id="meta">loading the module…</div>
+  </div>
+  <p class="lede">
+    Every level here ships with a <b>machine proof</b>: an exhaustive breadth-first search over the
+    action graph that finds the shortest solution, plus the solution tape itself. A level is only in
+    this list if the search proved its par, so "solvable in N moves" is a fact about the level rather
+    than a designer's hope.
+  </p>
+  <div class="levels" id="levels"></div>
+  <div class="stage">
+    <canvas id="screen" width="480" height="270"></canvas>
+  </div>
+  <div class="bar">
+    <div class="moves" id="moves">moves — / par —</div>
+    <div class="pads">
+      <span></span><button data-act="0:0" title="step north">↑</button><span></span>
+      <button data-act="0:3" title="step west">←</button>
+      <button data-act="0:2" title="step south">↓</button>
+      <button data-act="0:1" title="step east">→</button>
+    </div>
+    <div class="pads">
+      <span></span><button class="dash" data-act="1:0" title="dash north">⇈</button><span></span>
+      <button class="dash" data-act="1:3" title="dash west">⇇</button>
+      <button class="dash" data-act="1:2" title="dash south">⇊</button>
+      <button class="dash" data-act="1:1" title="dash east">⇉</button>
+    </div>
+    <button class="act" id="hint" aria-pressed="false">hint</button>
+    <button class="act" id="reset">reset</button>
+    <button class="act" id="watch">watch the proof</button>
+  </div>
+  <p class="proof" id="proof">—</p>
+  <div class="win" id="win" hidden></div>
+  <div class="foot">
+    <div><kbd>WASD</kbd>/<kbd>arrows</kbd> step · <kbd>Shift</kbd>+direction dash · <kbd>H</kbd> hint · <kbd>R</kbd> reset</div>
+    <div><a href="index.html">the game</a> · <a href="leaderboard.html">leaderboard</a> · <a href="replay.html">replay viewer</a></div>
+  </div>
+  <div id="error" hidden></div>
+</div>
+<script type="module">
+import { loadIchor, FB_W, FB_H, TICK_HZ } from './ichor.js'
+
+const canvas = document.getElementById('screen')
+const ctx = canvas.getContext('2d', { alpha: false })
+const image = ctx.createImageData(FB_W, FB_H)
+const levelsEl = document.getElementById('levels')
+const movesEl = document.getElementById('moves')
+const proofEl = document.getElementById('proof')
+const winEl = document.getElementById('win')
+const metaEl = document.getElementById('meta')
+const errorEl = document.getElementById('error')
+
+// The action encoding matches the module: kind * 4 + direction index, directions N, E, S, W.
+const STEP = { n: 0, e: 1, s: 2, w: 3 }
+
+let ichor = null
+let index = 0
+let hintOn = false
+let watching = null
+let lastMoveAt = 0
+
+function action(kind, dirIndex) {
+  return (kind << 2) | dirIndex
+}
+
+function draw() {
+  const pixels = ichor.puzzleRender(1)
+  if (pixels.length === image.data.length) {
+    image.data.set(pixels)
+    ctx.putImageData(image, 0, 0)
+  }
+}
+
+function hud() {
+  const h = ichor.puzzleHud()
+  const perfect = h.arrived && h.moves === h.par
+  movesEl.innerHTML = `moves <b>${h.moves}</b> / par ${h.par}` +
+    (h.dash > 0 ? ` · dash recharging (${h.dash})` : ' · dash ready')
+  if (h.arrived) {
+    winEl.hidden = false
+    winEl.textContent = perfect
+      ? `perfect clear — solved in par (${h.par} moves), and the proof says no shorter answer exists`
+      : `solved in ${h.moves} moves against a par of ${h.par}`
+  }
+  return h
+}
+
+function status() {
+  const h = ichor.puzzleHud()
+  proofEl.innerHTML = `proven solvable in <b>${h.par}</b> moves · ` +
+    `<b>${h.explored.toLocaleString('en-US')}</b> states explored by the search`
+  return h
+}
+
+function act(a) {
+  if (!ichor || watching) return
+  const solved = ichor.puzzleAct(a)
+  lastMoveAt = performance.now()
+  hud()
+  draw()
+  if (solved) {
+    winEl.hidden = false
+    if (hintOn) {
+      hintOn = false
+      ichor.puzzleHint(false)
+      document.getElementById('hint').setAttribute('aria-pressed', 'false')
+    }
+  }
+}
+
+function loadLevel(i) {
+  index = i
+  watching = null
+  winEl.hidden = true
+  ichor.closePuzzle()
+  ichor.openPuzzle(i)
+  ichor.puzzleHint(hintOn)
+  for (const b of levelsEl.querySelectorAll('button')) {
+    b.classList.toggle('on', Number(b.dataset.i) === i)
+  }
+  status()
+  hud()
+  draw()
+}
+
+function watchProof() {
+  if (watching) { watching = null; return }
+  ichor.puzzleReset()
+  winEl.hidden = true
+  const moves = ichor.puzzleSolution()
+  let n = 0
+  watching = setInterval(() => {
+    if (n >= moves.length) {
+      clearInterval(watching)
+      watching = null
+      return
+    }
+    ichor.puzzleAct(moves[n])
+    n += 1
+    hud()
+    draw()
+  }, 260)
+}
+
+async function boot() {
+  ichor = await loadIchor('ichor.wasm')
+  const count = ichor.puzzleCount()
+  metaEl.textContent = `${count} levels · engine v${ichor.version}`
+  for (let i = 0; i < count; i += 1) {
+    const b = document.createElement('button')
+    b.dataset.i = String(i)
+    b.innerHTML = `${i + 1}<span class="p">par ${ichor.puzzlePar(i)}</span>`
+    b.addEventListener('click', () => loadLevel(i))
+    levelsEl.appendChild(b)
+  }
+  loadLevel(0)
+  requestAnimationFrame(tick)
+}
+
+function tick() {
+  // The board is turn-based: frames only need to keep the sparks alive, so one render per frame
+  // with no alpha interpolation is enough.
+  if (ichor && !watching && performance.now() - lastMoveAt < 220) draw()
+  requestAnimationFrame(tick)
+}
+
+document.getElementById('hint').addEventListener('click', () => {
+  hintOn = !hintOn
+  ichor.puzzleHint(hintOn)
+  document.getElementById('hint').setAttribute('aria-pressed', hintOn ? 'true' : 'false')
+  draw()
+})
+document.getElementById('reset').addEventListener('click', () => {
+  watching = null
+  ichor.puzzleReset()
+  winEl.hidden = true
+  hud()
+  draw()
+})
+document.getElementById('watch').addEventListener('click', watchProof)
+for (const b of document.querySelectorAll('.pads button')) {
+  const [kind, dir] = b.dataset.act.split(':').map(Number)
+  b.addEventListener('click', () => act(action(kind, dir)))
+}
+
+const KEY_DIR = { w: STEP.n, arrowup: STEP.n, d: STEP.e, arrowright: STEP.e, s: STEP.s, arrowdown: STEP.s, a: STEP.w, arrowleft: STEP.w }
+window.addEventListener('keydown', (ev) => {
+  const k = ev.key.toLowerCase()
+  if (KEY_DIR[k] !== undefined) {
+    ev.preventDefault()
+    act(action(ev.shiftKey ? 1 : 0, KEY_DIR[k]))
+  } else if (k === 'h') {
+    document.getElementById('hint').click()
+  } else if (k === 'r') {
+    document.getElementById('reset').click()
+  }
+})
+
+boot().catch((err) => {
+  errorEl.hidden = false
+  errorEl.textContent = `puzzles failed to start: ${err.message}`
+  console.error(err)
+})
+</script>
+</html>

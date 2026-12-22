@@ -636,3 +636,164 @@ pub fn c_duel_aim_at(handle: u64, frame_x: u32, frame_y: u32) -> u32 {
     std.hot.box_put<Duel>(handle, move d)
     bucket
 }
+
+// ---- puzzles ------------------------------------------------------------------------------
+//
+// A level is played one action at a time and every action is a fixed run of ticks, so the page
+// never touches the simulation directly: it picks an action, the module advances the same arena
+// the solver proved. The proof travels with the level, so the page can say "proven" and mean it.
+
+struct Puzzle {
+    level: ichor.puzzle.Level
+    arena: ichor.arena.Arena
+    pres: ichor.present.Present
+    fb: ichor.render.Fb
+    moves: u32
+    arrived: bool
+    hint: bool
+}
+
+@export("ic_puzzle_count")
+pub fn c_puzzle_count() -> u32 {
+    ichor.puzzle_levels.COUNT.to_u32()
+}
+
+/// The proved par of a shipped level, so a menu can show it without opening the level.
+@export("ic_puzzle_par")
+pub fn c_puzzle_par(index: u32) -> u32 {
+    if index.to_u64() >= ichor.puzzle_levels.COUNT { return 0u32 }
+    ichor.puzzle_levels.PARS[index.to_u64()]
+}
+
+@export("ic_puzzle_open")
+pub fn c_puzzle_open(index: u32) -> u64 {
+    let .Some(level) = ichor.puzzle_levels.level(index.to_u64()) else { return 0u64 }
+    std.hot.box_new<Puzzle>(Puzzle {
+        arena: ichor.puzzle.start(level)
+        level: level
+        pres: ichor.present.Present.new()
+        fb: ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+        moves: 0u32
+        arrived: false
+        hint: false
+    })
+}
+
+@export("ic_puzzle_close")
+pub fn c_puzzle_close(handle: u64) -> bool {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return false }
+    let _ = p
+    true
+}
+
+@export("ic_puzzle_reset")
+pub fn c_puzzle_reset(handle: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    p.arena = ichor.puzzle.start(p.level)
+    ichor.present.Present.sync(mut p.pres, p.arena)
+    p.moves = 0u32
+    p.arrived = false
+    let n: u32 = p.level.par
+    std.hot.box_put<Puzzle>(handle, move p)
+    n
+}
+
+/// Plays one action (`kind * 4 + direction index`). Returns 1 once the level is solved, 0 otherwise.
+@export("ic_puzzle_act")
+pub fn c_puzzle_act(handle: u64, action: u32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    let solved: u32 = 0u32
+    if !p.arrived && action < ichor.puzzle.ACTIONS.to_u32() {
+        p.arena = ichor.puzzle.step(p.arena, action.to_u8())
+        // A move is a discrete jump, not an interpolated one: snap the presenter to the new state
+        // so the body is drawn where the simulation put it.
+        ichor.present.Present.sync(mut p.pres, p.arena)
+        p.moves += 1u32
+        if ichor.puzzle.arrived(p.level, p.arena) {
+            p.arrived = true
+            solved = 1u32
+        }
+    }
+    std.hot.box_put<Puzzle>(handle, move p)
+    solved
+}
+
+/// `[par, moves, arrived, dash_ready, action_budget, states_explored]`.
+@export("ic_puzzle_hud")
+pub fn c_puzzle_hud(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    let slot: u64 = ichor.arena.human_handle(p.arena).slot.to_u64()
+    let words: [u32; 6] = [
+        p.level.par,
+        p.moves,
+        if p.arrived { 1u32 } else { 0u32 },
+        ichor.arena.dash_ready(p.arena, slot).to_u32(),
+        ichor.puzzle.ACTIONS.to_u32(),
+        p.level.explored.to_u32(),
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 && i < out.len() {
+        out[i] = words[i]
+        i += 1u64
+    }
+    std.hot.box_put<Puzzle>(handle, move p)
+    6u32
+}
+
+/// Whether the next move of the proven solution is drawn on the board.
+@export("ic_puzzle_hint")
+pub fn c_puzzle_hint(handle: u64, on: u32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    p.hint = on != 0u32
+    let answer: u32 = if p.hint { 1u32 } else { 0u32 }
+    std.hot.box_put<Puzzle>(handle, move p)
+    answer
+}
+
+/// The next move of the proven solution while the player is still following it, else `0xffffffff`.
+/// Turning the ghost on is how a stuck player sees the proof instead of being told about it.
+@export("ic_puzzle_ghost")
+pub fn c_puzzle_ghost(handle: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0xffff_ffffu32 }
+    let next: u32 = if p.moves.to_u64() < p.level.moves.len() {
+        p.level.moves[p.moves.to_u64()].to_u32()
+    } else {
+        0xffff_ffffu32
+    }
+    std.hot.box_put<Puzzle>(handle, move p)
+    next
+}
+
+/// The bodies and walls after `index` moves of the proven solution, for drawing the ghost path.
+@export("ic_puzzle_solution")
+pub fn c_puzzle_solution(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    let n: u64 = ichor.math.min_u64(p.level.moves.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = p.level.moves[i].to_u32()
+        i += 1u64
+    }
+    std.hot.box_put<Puzzle>(handle, move p)
+    n.to_u32()
+}
+
+@export("ic_puzzle_render")
+pub fn c_puzzle_render(handle: u64, alpha_q16: i32, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Puzzle>(handle) else { return 0u32 }
+    let alpha: f32 = ichor.render.clampf(alpha_q16.to_f32() / 65536.0, 0.0, 1.0)
+    ichor.present.draw_board(mut p.fb, mut p.pres, p.arena, alpha)
+    ichor.present.draw_goal(mut p.fb, p.level, 255u8)
+    if p.hint && !p.arrived && p.moves.to_u64() < p.level.moves.len() {
+        ichor.present.draw_hint(mut p.fb, p.arena, p.level.moves[p.moves.to_u64()])
+    }
+    let frame: [u8] = ichor.render.Fb.pixels(p.fb)
+    let n: u64 = ichor.math.min_u64(frame.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = frame[i]
+        i += 1u64
+    }
+    std.hot.box_put<Puzzle>(handle, move p)
+    n.to_u32()
+}

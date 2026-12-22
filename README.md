@@ -146,6 +146,48 @@ duel — so anyone can attack a running relay by hand. `server/relay_tests.blood
 cases through the real router, and `node tools/wasm-duel-envelope.mjs` proves the envelope the
 browser builds is one the native relay accepts.
 
+## Puzzles with a proof
+
+A puzzle level here ships with its own proof of solvability, not a designer's say-so. A level is the
+arena with its own walls, one body, and a small action set — one action is a fixed run of ticks of a
+fixed input, so a level is a graph over states at action boundaries and the same `ichor.arena.tick`
+decides everything:
+
+| action | ticks | what happens |
+| --- | --- | --- |
+| step (4 directions) | 8 | hold one direction; the body accelerates, so a step is two to three cells |
+| dash-step (4 directions) | 8 | the same, with dash pressed on the first tick |
+
+A generator picks a wall layout, a spawn and a goal, then runs a **breadth-first search** over that
+action graph until it reaches the goal. The first arrival is the shortest, so the search *is* the
+proof of par; a candidate the search cannot prove inside the node budget is discarded, and so is one
+whose par is below the floor. The shipped level stores its seed, walls, spawn, goal, par, the state
+count the search explored, and the solution tape, sealed with BLAKE3:
+
+```text
+magic "ICHOR-PU" · version u32 · seed u64 · par u32 · explored u64
+wall_count u32 · spawn (i32,i32) · goal (i32,i32) · move_count u64 · reserved u64
+walls:  count × { x, y, w, h } i32
+moves:  move_count × u8        (kind * 4 + direction index)
+trailer: BLAKE3 over everything above
+```
+
+```sh
+./ichor puzzle gen --seed 7 --out level.puz    # generate, prove, then write
+./ichor puzzle check --file level.puz          # re-prove a level against its own artifact
+./ichor puzzle batch --seeds 100               # the par distribution over a hundred seeds
+./ichor puzzle bake --seeds 12                 # bake proven levels into engine/levels.blood
+```
+
+`check` is the interesting one: it replays the stored solution, re-runs the search, and refuses the
+level unless the search finds the same par, the stored solution reaches the goal, and its length is
+that par. A level whose walls moved fails its own proof instead of quietly becoming a different
+puzzle — which is exactly what the suite asserts.
+
+The puzzle screen (`puzzle.html`) plays the same module: moves, par, a hint chevron that draws the
+next proven move on the board, and "watch the proof", which replays the stored solution move by move.
+Finishing in par is a perfect clear, and the line under the board says why that is a fact.
+
 ## Replays
 
 A replay is a header, the input tape, and a checkpoint log:
@@ -182,7 +224,7 @@ wasm IR).
 
 ```sh
 blood load .                                     # stage the store once
-blood test                                       # 42 tests: determinism, replay, golden frame, lockstep, verification
+blood test                                       # 49 tests: determinism, replay, golden frame, lockstep, verification, puzzles
 blood build ichor.main -o ichor                  # native CLI
 tools/build.sh                                   # dist/: ichor.wasm + the HTML/JS shell
 tools/serve.sh 8080                              # build + relay: static files and /api rooms
@@ -246,7 +288,7 @@ rasteriser, and the host renders at display rate from interpolated state.
 | `engine/net.blood` | the lockstep session: two tapes, a stall rule, an ordered merge |
 | `engine/render.blood` | 480×270 RGBA framebuffer and its primitives |
 | `engine/present.blood` | camera, interpolation, the scene |
-| `engine/main.blood` | native CLI (`selftest`, `run`, `verify`, `frame`) |
+| `engine/main.blood` | native CLI (`selftest`, `run`, `verify`, `frame`, `puzzle`) |
 | `web/main.blood` | the Wasm export surface (`ic_*`) |
 | `web/shell/` | `index.html`, `replay.html`, `ichor.js` — a host that packs inputs and blits |
 | `web/shell/duel.js` | the room: waiting, polling, checkpoint exchange, desync banner, resume |

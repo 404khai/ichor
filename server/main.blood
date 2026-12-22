@@ -142,6 +142,7 @@ pub struct Assets {
     js: std.bytes.Bytes
     duel: std.bytes.Bytes
     board: std.bytes.Bytes
+    puzzle: std.bytes.Bytes
     proof: std.bytes.Bytes
     wasm: std.bytes.Bytes
 }
@@ -152,9 +153,10 @@ pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoEr
     let js: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.js"))?)
     let duel: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "duel.js"))?)
     let board: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "leaderboard.html"))?)
+    let puzzle: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "puzzle.html"))?)
     let proof: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "proof.js"))?)
     let wasm: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.wasm"))?)
-    Assets { index: index, replay: replay, js: js, duel: duel, board: board, proof: proof, wasm: wasm }
+    Assets { index: index, replay: replay, js: js, duel: duel, board: board, puzzle: puzzle, proof: proof, wasm: wasm }
 }
 
 // ---- parsing ---------------------------------------------------------------------------
@@ -451,6 +453,10 @@ pub fn handle(mut r: Relay, mut store: ichor.relay.store.Store, method: str, pat
     }
     if path == "/ichor.wasm" {
         reply(mut out, "200 OK", CT_WASM, assets.wasm.view_of())
+        return
+    }
+    if path == "/puzzle.html" {
+        reply(mut out, "200 OK", CT_HTML, assets.puzzle.view_of())
         return
     }
     if path == "/leaderboard.html" {

@@ -1,0 +1,123 @@
+namespace ichor.puzzle_tests
+
+/// A level with the spawn sealed inside a three-by-three box of walls: no legal move exists, so a
+/// solver that returns a par for this is broken, not clever.
+fn sealed_level(seed: u64) -> ichor.puzzle.Level {
+    let walls: [[i32; 4]; 12] = [[6, 6, 3, 1], [6, 9, 3, 1], [6, 7, 1, 2], [8, 7, 1, 2],
+        [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+        [0, 0, 0, 0], [0, 0, 0, 0]]
+    ichor.puzzle.Level {
+        seed: seed
+        walls: walls
+        wall_n: 4u64
+        spawn: [7, 8]
+        goal: [30, 14]
+        par: 5u32
+        explored: 1u64
+        moves: []
+    }
+}
+
+test "a sealed level is rejected by the solver" {
+    let level: ichor.puzzle.Level = sealed_level(11u64)
+    let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+    assert !proof.ok
+    assert ichor.puzzle.solve(level, ichor.puzzle.NODE_BUDGET) is .None
+}
+
+test "a generated level proves itself, and its par is the length of its solution" {
+    let level: ichor.puzzle.Level = ichor.puzzle.gen(3u64) ?? sealed_level(0u64)
+    let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+    assert proof.ok
+    assert proof.par == level.par
+    assert proof.replay_par == level.par
+    assert level.par >= ichor.puzzle.PAR_FLOOR
+    assert level.moves.len() == level.par.to_u64()
+    assert proof.explored > 0u64
+}
+
+test "the stored solution replays through the arena and arrives" {
+    let level: ichor.puzzle.Level = ichor.puzzle.gen(5u64) ?? sealed_level(0u64)
+    let (a, won) = ichor.puzzle.play(level, level.moves.view_of())
+    assert won
+    assert ichor.arena.is_puzzle(a)
+    assert ichor.arena.tick_of(a) == level.par.to_u64() * ichor.puzzle.ACTION_TICKS
+    // And it arrives exactly then: one move earlier is not yet there, which is what par means.
+    let (before, arrived_early) = ichor.puzzle.play(level, level.moves.view_of()[0u64..level.par.to_u64() - 1u64])
+    assert !arrived_early
+    let _ = before
+}
+
+test "a wall moved onto the goal breaks the stored proof" {
+    let level: ichor.puzzle.Level = ichor.puzzle.gen(7u64) ?? sealed_level(0u64)
+    assert ichor.puzzle.check(level).ok
+    let moved: ichor.puzzle.Level = ichor.puzzle.Level {
+        seed: level.seed
+        walls: level.walls
+        wall_n: level.wall_n
+        spawn: level.spawn
+        goal: level.goal
+        par: level.par
+        explored: level.explored
+        moves: level.moves.clone()
+    }
+    // Put a block on the goal: the same par, the same moves, and no way to arrive.
+    moved.walls[1u64] = [level.goal[0u64] - 1i32, level.goal[1u64] - 1i32, 3, 3]
+    let proof: ichor.puzzle.Proof = ichor.puzzle.check(moved)
+    assert !proof.ok
+    assert !ichor.puzzle.same_layout(level, moved)
+}
+
+test "a level artifact survives the round trip and still proves" {
+    let level: ichor.puzzle.Level = ichor.puzzle.gen(9u64) ?? sealed_level(0u64)
+    let bytes: Vec<u8> = ichor.puzzle.encode(level)
+    let back: ichor.puzzle.Level = ichor.puzzle.decode(bytes.view_of()) ?? sealed_level(0u64)
+    assert ichor.puzzle.same_layout(level, back)
+    assert back.par == level.par
+    assert back.moves.len() == level.moves.len()
+    assert ichor.puzzle.check(back).ok
+    // A single flipped byte in the middle of the artifact must not decode.
+    let bad: Vec<u8> = []
+    bad.push_bytes(bytes.view_of())
+    let at: u64 = bytes.len() / 2u64
+    bad[at] = bad[at] ^ 0xffu8
+    assert ichor.puzzle.decode(bad.view_of()) is .None
+}
+
+test "every shipped level carries a passing proof" {
+    let n: u64 = ichor.puzzle_levels.COUNT
+    assert n >= 6u64
+    let i: u64 = 0u64
+    while i < n {
+        let level: ichor.puzzle.Level = ichor.puzzle_levels.level(i) ?? sealed_level(0u64)
+        let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+        assert proof.ok
+        assert proof.par == ichor.puzzle_levels.PARS[i]
+        assert level.moves.len() == level.par.to_u64()
+        assert ichor.puzzle_levels.EXPLORED[i].to_u64() == level.explored
+        i += 1u64
+    }
+}
+
+test "every generated level in twenty seeds ships with a passing proof" {
+    let i: u64 = 0u64
+    let proved: u64 = 0u64
+    while i < 20u64 {
+        match ichor.puzzle.gen(i + 1u64) {
+            .None => (),
+            .Some(level) => {
+                let proof: ichor.puzzle.Proof = ichor.puzzle.check(level)
+                if proof.ok {
+                    proved += 1u64
+                    assert level.par >= ichor.puzzle.PAR_FLOOR
+                    assert level.par <= ichor.puzzle.PAR_CAP
+                    assert level.moves.len() == level.par.to_u64()
+                }
+            },
+        }
+        i += 1u64
+    }
+    // The generator is allowed to discard candidates; it is not allowed to ship an unproved level,
+    // and it must not discard nearly everything either.
+    assert proved >= 18u64
+}
