@@ -22,6 +22,10 @@ pub struct Outcome {
     score3: i32
 }
 
+pub fn Outcome.final_hash_of(o: Outcome) -> [u8; 32] {
+    o.final_hash
+}
+
 pub fn Outcome.final_hex(o: Outcome) -> str {
     ichor.hash.hex32(o.final_hash)
 }

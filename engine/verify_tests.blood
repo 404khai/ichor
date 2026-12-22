@@ -1,0 +1,354 @@
+namespace ichor.verify_tests
+
+const HASH_EVERY: u64 = ichor.hash.HASH_INTERVAL
+
+/// Does `hay` contain `needle`? `str.find` reports absence as an error, which is noise in a test.
+fn contains(hay: str, needle: str) -> bool {
+    let hit: Option<u64> = try { Option.Some(hay.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    hit is .Some { .. }
+}
+
+fn tape_of(words: [u32]) -> ichor.input.Tape {
+    let t: ichor.input.Tape = ichor.input.Tape.with_capacity(words.len())
+    let i: u64 = 0u64
+    while i < words.len() {
+        ichor.input.Tape.push(mut t, words[i])
+        i += 1u64
+    }
+    t
+}
+
+fn scripted(seed: u64, length: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(length)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
+    let i: u64 = 0u64
+    while i < length {
+        let dir: u8 = ((i / 17u64) % 8u64).to_u8() + 1u8
+        let aim: u16 = ichor.rng.Stream.below(mut s, 256u32).to_u16()
+        let fire: bool = ichor.rng.Stream.below(mut s, 100u32) < 60u32
+        out.push(ichor.input.pack(dir, aim, fire, false, false, false))
+        i += 1u64
+    }
+    out
+}
+
+/// The winner the game would report: highest score, a tie counts as no winner.
+fn winner_of(scores: [i32; 4], players: u64) -> u32 {
+    let best: i32 = scores[0u64]
+    let at: u32 = 0u32
+    let i: u64 = 1u64
+    let tie: bool = false
+    while i < players {
+        if scores[i] > best {
+            best = scores[i]
+            at = i.to_u32()
+            tie = false
+        } else if scores[i] == best {
+            tie = true
+        }
+        i += 1u64
+    }
+    if tie { 0xffff_ffffu32 } else { at }
+}
+
+/// The honest client: play `tape`, record every checkpoint, and claim what it saw.
+fn honest_solo(seed: u64, ticks: u64, tape: [u32]) -> (Vec<ichor.envelope.Cp>, [u8; 32], [i32; 4], u32) {
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let cps: Vec<ichor.envelope.Cp> = Vec.with_capacity<ichor.envelope.Cp>(ticks / HASH_EVERY + 2u64)
+    cps.push(ichor.envelope.Cp { tick: 0u64, hash: ichor.hash.world(a) })
+    let t: u64 = 0u64
+    while t < ticks {
+        ichor.arena.tick(mut a, tape[t])
+        let now: u64 = ichor.arena.tick_of(a)
+        if now % HASH_EVERY == 0u64 {
+            cps.push(ichor.envelope.Cp { tick: now, hash: ichor.hash.world(a) })
+        }
+        t += 1u64
+    }
+    let scores: [i32; 4] = [
+        ichor.arena.score(a, 0u64),
+        ichor.arena.score(a, 1u64),
+        ichor.arena.score(a, 2u64),
+        ichor.arena.score(a, 3u64),
+    ]
+    (cps, ichor.hash.world(a), scores, winner_of(scores, 4u64))
+}
+
+fn honest_duel(seed: u64, ticks: u64, lane0: [u32], lane1: [u32]) -> (Vec<ichor.envelope.Cp>, [u8; 32], [i32; 4]) {
+    let a: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let cps: Vec<ichor.envelope.Cp> = Vec.with_capacity<ichor.envelope.Cp>(ticks / HASH_EVERY + 2u64)
+    cps.push(ichor.envelope.Cp { tick: 0u64, hash: ichor.hash.world(a) })
+    let t: u64 = 0u64
+    while t < ticks {
+        ichor.arena.duel_tick(mut a, lane0[t], lane1[t])
+        let now: u64 = ichor.arena.tick_of(a)
+        if now % HASH_EVERY == 0u64 {
+            cps.push(ichor.envelope.Cp { tick: now, hash: ichor.hash.world(a) })
+        }
+        t += 1u64
+    }
+    let scores: [i32; 4] = [
+        ichor.arena.score(a, 0u64),
+        ichor.arena.score(a, 1u64),
+        ichor.arena.score(a, 2u64),
+        ichor.arena.score(a, 3u64),
+    ]
+    (cps, ichor.hash.world(a), scores)
+}
+
+fn claims_of(scores: [i32; 4], winner: u32, final_hash: [u8; 32]) -> ichor.envelope.Claims {
+    ichor.envelope.Claims { scores: scores, winner: winner, final_hash: final_hash }
+}
+
+/// Rewrites the 32-byte trailer after an edit, so a test can forge a *structurally valid* envelope
+/// and the verifier has to judge the contents rather than the checksum.
+fn reseal(bytes: [u8]) -> Vec<u8> {
+    let body_end: u64 = bytes.len() - 32u64
+    let trailer: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let out: Vec<u8> = []
+    out.push_bytes(bytes[0u64..body_end])
+    out.push_bytes(trailer)
+    out
+}
+
+fn flip_byte(bytes: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    out[at] = out[at] ^ 0xffu8
+    out
+}
+
+fn patch_u32(bytes: [u8], at: u64, v: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+    out
+}
+
+/// (a) The happy path: an honest envelope verifies against a fresh native run.
+test "a valid replay verifies" {
+    let seed: u64 = 4242u64
+    let ticks: u64 = 320u64
+    let tape: Vec<u32> = scripted(seed ^ 0x5a5au64, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    let v: ichor.verify.Verdict = ichor.verify.check(env.view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.VERIFIED
+    assert ichor.verify.Verdict.ok(v)
+    assert ichor.verify.Verdict.ticks(v) == ticks
+    assert ichor.verify.Verdict.final_hex(v) == ichor.hash.hex32(final_hash)
+    assert !ichor.verify.Verdict.discrepancy(v)
+    assert ichor.verify.Verdict.score(v, 0u64) == scores[0u64]
+    // Same answer as running the tape directly, which is the whole claim.
+    let direct: ichor.sim.Outcome = ichor.sim.run(seed, tape_of(tape.view_of()), ticks)
+    assert ichor.sim.Outcome.final_hex(direct) == ichor.verify.Verdict.final_hex(v)
+}
+
+/// (b) One flipped input word after the fact is caught, and the report names the first tick where
+/// the tape stops producing the checkpoints the submitter sent.
+test "a flipped tape byte is caught and names the tick" {
+    let seed: u64 = 99u64
+    let ticks: u64 = 200u64
+    let tape: Vec<u32> = scripted(seed ^ 0x7777u64, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    // Word 37 lives at header 120 + 37 * 4; flipping it changes the input from tick 37 on, so the
+    // first checkpoint that can disagree is tick 48.
+    let forged: Vec<u8> = reseal(flip_byte(env.view_of(), 120u64 + 37u64 * 4u64))
+    let v: ichor.verify.Verdict = ichor.verify.check(forged.view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.DIVERGED
+    assert !ichor.verify.Verdict.ok(v)
+    assert ichor.verify.Verdict.first_bad_tick(v) == 48u64
+    assert contains(ichor.verify.Verdict.reason(v), "tick 48")
+}
+
+/// (c) A claim better than the tape produces is corrected to the true result, not rejected and not
+/// believed. The response says the tape wins.
+test "a better claimed score is corrected to the simulated one" {
+    let seed: u64 = 7u64
+    let ticks: u64 = 240u64
+    let tape: Vec<u32> = scripted(seed ^ 0x1234u64, ticks)
+    let (cps, final_hash, scores, _winner) = honest_solo(seed, ticks, tape.view_of())
+    let lies: [i32; 4] = [scores[0u64] + 40, 0, 0, 0]
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(lies, 0u32, final_hash))
+    let v: ichor.verify.Verdict = ichor.verify.check(env.view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.CORRECTED
+    assert ichor.verify.Verdict.ok(v)
+    assert ichor.verify.Verdict.discrepancy(v)
+    assert ichor.verify.Verdict.score(v, 0u64) == scores[0u64]
+    assert ichor.verify.Verdict.claimed_scores(v)[0u64] == scores[0u64] + 40
+    assert contains(ichor.verify.Verdict.reason(v), "replaced")
+}
+
+/// (d) A tape from another engine version is refused by name, never simulated on a guess.
+test "a different engine version is refused with a reason" {
+    let seed: u64 = 31u64
+    let ticks: u64 = 96u64
+    let tape: Vec<u32> = scripted(seed ^ 0xabcdu64, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    let bumped: Vec<u8> = reseal(patch_u32(env.view_of(), 16u64, ichor.sim.ENGINE_VERSION + 1u32))
+    let v: ichor.verify.Verdict = ichor.verify.check(bumped.view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.REFUSED
+    assert !ichor.verify.Verdict.ok(v)
+    assert contains(ichor.verify.Verdict.reason(v), "engine version")
+}
+
+/// (e) A truncated tape is refused rather than simulated as far as it goes.
+test "a truncated tape is refused" {
+    let seed: u64 = 12u64
+    let ticks: u64 = 160u64
+    let tape: Vec<u32> = scripted(seed ^ 0x4242u64, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    // Cut 20 bytes off the end of the payload (inside the checkpoint record) and reseal: the sizes
+    // in the header no longer describe the file.
+    let cut: Vec<u8> = []
+    cut.push_bytes(env.view_of()[0u64..env.len() - 52u64])
+    let v: ichor.verify.Verdict = ichor.verify.check(reseal(cut.view_of()).view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.REFUSED
+    assert contains(ichor.verify.Verdict.reason(v), "truncated")
+
+    // And a tape whose words run out before the tick count it claims.
+    let short: Vec<u32> = Vec.with_capacity<u32>(40u64)
+    let si: u64 = 0u64
+    while si < 40u64 {
+        short.push(tape[si])
+        si += 1u64
+    }
+    let (short_cps, short_hash, short_scores, short_winner) = honest_solo(seed, 40u64, short.view_of())
+    let lying: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], short.view_of(), short_cps, claims_of(short_scores, short_winner, short_hash))
+    let v2: ichor.verify.Verdict = ichor.verify.check(lying.view_of())
+    assert ichor.verify.Verdict.kind_of(v2) == ichor.verify.REFUSED
+    assert contains(ichor.verify.Verdict.reason(v2), "shorter than the tick count")
+}
+
+/// (f) There is no field for a state. Two envelopes with the same tape and wildly different claims
+/// simulate to the same world — the claims cannot move a duellist, so "a tape that implies an
+/// impossible state" is unreachable by construction, not by validation.
+test "a tape cannot describe a state: only the simulation decides" {
+    let seed: u64 = 2024u64
+    let ticks: u64 = 128u64
+    let tape: Vec<u32> = scripted(seed ^ 0xfeedu64, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let honest: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    let (cps2, _h2, _s2, _w2) = honest_solo(seed, ticks, tape.view_of())
+    let boast: [i32; 4] = [9999, 9999, 0, 0]
+    let absurd: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps2, claims_of(boast, 0u32, [0u8; 32]))
+    let a: ichor.verify.Verdict = ichor.verify.check(honest.view_of())
+    let b: ichor.verify.Verdict = ichor.verify.check(absurd.view_of())
+    // The lies change nothing about the world: same final hash, same score, same tick.
+    assert ichor.verify.Verdict.final_hex(a) == ichor.verify.Verdict.final_hex(b)
+    assert ichor.verify.Verdict.score(b, 0u64) == scores[0u64]
+    assert ichor.verify.Verdict.ticks(b) == ichor.verify.Verdict.ticks(a)
+    assert ichor.verify.Verdict.kind_of(b) == ichor.verify.CORRECTED
+    // The only inputs `check` accepts are bytes; a state, a position or a speed has nowhere to go.
+    // (The signature is the assertion: `pub fn check(bytes: [u8]) -> Verdict`.)
+    assert ichor.verify.Verdict.discrepancy(b)
+}
+
+/// A duel envelope carries both tapes and verifies the same way, so a two-player match is provable
+/// by a third party who was not in the room.
+test "a duel envelope proves a two-tape match" {
+    let seed: u64 = 5150u64
+    let ticks: u64 = 192u64
+    let lane0: Vec<u32> = scripted(seed ^ 0x1111u64, ticks)
+    let lane1: Vec<u32> = scripted(seed ^ 0x2222u64, ticks)
+    let (cps, final_hash, scores) = honest_duel(seed, ticks, lane0.view_of(), lane1.view_of())
+    let winners: u32 = if scores[0u64] > scores[1u64] { 0u32 } else if scores[1u64] > scores[0u64] { 1u32 } else { 0xffff_ffffu32 }
+    let env: Vec<u8> = ichor.envelope.encode_duel(seed, ticks, lane0.view_of(), lane1.view_of(), cps, claims_of(scores, winners, final_hash))
+    let v: ichor.verify.Verdict = ichor.verify.check(env.view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.VERIFIED
+    assert ichor.verify.Verdict.final_hex(v) == ichor.hash.hex32(final_hash)
+
+    // Flipping one duellist's input is caught at the next checkpoint, exactly as in solo.
+    let forged: Vec<u8> = reseal(flip_byte(env.view_of(), 120u64 + 50u64 * 4u64))
+    let bad: ichor.verify.Verdict = ichor.verify.check(forged.view_of())
+    assert ichor.verify.Verdict.kind_of(bad) == ichor.verify.DIVERGED
+    assert ichor.verify.Verdict.first_bad_tick(bad) == 64u64
+}
+
+/// Structural refusals: junk, a broken trailer, and a hand-edited lane count.
+test "malformed envelopes are refused, not simulated" {
+    let junk: Vec<u8> = [1u8, 2u8, 3u8]
+    assert ichor.verify.Verdict.kind_of(ichor.verify.check(junk.view_of())) == ichor.verify.REFUSED
+
+    let seed: u64 = 5u64
+    let ticks: u64 = 64u64
+    let tape: Vec<u32> = scripted(seed, ticks)
+    let (cps, final_hash, scores, winner) = honest_solo(seed, ticks, tape.view_of())
+    let env: Vec<u8> = ichor.envelope.encode_solo(seed, ticks, [], tape.view_of(), cps, claims_of(scores, winner, final_hash))
+    // A single bit flipped anywhere in the body breaks the trailer.
+    let v: ichor.verify.Verdict = ichor.verify.check(flip_byte(env.view_of(), 130u64).view_of())
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.REFUSED
+    assert contains(ichor.verify.Verdict.reason(v), "checksum")
+    // A lane count that disagrees with the kind is refused before any simulation.
+    let lanes: ichor.verify.Verdict = ichor.verify.check(reseal(patch_u32(env.view_of(), 40u64, 2u32)).view_of())
+    assert ichor.verify.Verdict.kind_of(lanes) == ichor.verify.REFUSED
+    assert contains(ichor.verify.Verdict.reason(lanes), "lane count")
+}
+
+/// The other blob a client can submit: the plain `.ichor` replay the game already writes with P.
+/// It carries its own checkpoints and checksum, so the verifier needs only the claimed score.
+test "a plain replay verifies, and a changed claim is corrected" {
+    let seed: u64 = 77u64
+    let tape: ichor.input.Tape = ichor.input.scripted(seed, 640u64)
+    let (o, log) = ichor.sim.run_checked(seed, tape, 640u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    let honest: i32 = ichor.sim.Outcome.score(o, 0u64)
+
+    let good: ichor.verify.Verdict = ichor.verify.check_any(bytes.view_of(), honest)
+    assert ichor.verify.Verdict.kind_of(good) == ichor.verify.VERIFIED
+    assert ichor.verify.Verdict.ticks(good) == 640u64
+    assert ichor.verify.Verdict.score(good, 0u64) == honest
+    assert !ichor.verify.Verdict.discrepancy(good)
+    assert ichor.verify.Verdict.final_hex(good) == ichor.sim.Outcome.final_hex(o)
+
+    let lying: ichor.verify.Verdict = ichor.verify.check_any(bytes.view_of(), honest + 4i32)
+    assert ichor.verify.Verdict.kind_of(lying) == ichor.verify.CORRECTED
+    assert ichor.verify.Verdict.discrepancy(lying)
+    assert ichor.verify.Verdict.score(lying, 0u64) == honest
+    assert ichor.verify.Verdict.claimed_scores(lying)[0u64] == honest + 4i32
+}
+
+test "a changed replay tape diverges, and the claim does not rescue it" {
+    let seed: u64 = 78u64
+    let tape: ichor.input.Tape = ichor.input.scripted(seed, 640u64)
+    let (_o, log) = ichor.sim.run_checked(seed, tape, 640u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    let patch: Vec<u8> = []
+    patch.push_bytes(bytes.view_of())
+    // The tape is 4 bytes per tick from the header on: overwrite ticks 80..112 with "hold north,
+    // keep firing", which is a different world from the original inputs.
+    let base: u64 = ichor.replay.HEADER_BYTES
+    let word: u32 = ichor.input.pack(7u8, 200u16, true, true, false, false)
+    let t: u64 = 80u64
+    while t < 112u64 {
+        let b: u64 = 0u64
+        while b < 4u64 {
+            patch[base + t * 4u64 + b] = (word >> (b * 8u64).to_u32()).to_u8()
+            b += 1u64
+        }
+        t += 1u64
+    }
+    ichor.replay.reseal(mut patch)
+    let v: ichor.verify.Verdict = ichor.verify.check_any(patch.view_of(), 0i32)
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.DIVERGED
+    assert ichor.verify.Verdict.first_bad_tick(v) != 0xffff_ffff_ffff_ffffu64
+}
+
+test "a blob that is neither envelope nor replay is refused" {
+    let junk: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 200u64 {
+        junk.push(0xa5u8)
+        i += 1u64
+    }
+    let v: ichor.verify.Verdict = ichor.verify.check_any(junk.view_of(), 3i32)
+    assert ichor.verify.Verdict.kind_of(v) == ichor.verify.REFUSED
+    assert ichor.verify.Verdict.reason(v).len() > 0u64
+}
+

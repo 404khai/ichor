@@ -141,6 +141,12 @@ pub fn Session.advance(mut s: Session, mut a: ichor.arena.Arena) -> bool {
     true
 }
 
+/// The peer's tape, for a proof: `remote[from..]`.
+pub fn Session.remote_from(s: Session, from: u64) -> [u32] {
+    if from >= s.remote.len() { return s.remote.view_of()[0u64..0u64] }
+    s.remote.view_of()[from..]
+}
+
 /// A peer's own tail, to upload: `local[from..]`.
 pub fn Session.local_from(s: Session, from: u64) -> [u32] {
     if from >= s.local.len() { return s.local.view_of()[0u64..0u64] }

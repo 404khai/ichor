@@ -1,0 +1,347 @@
+/// Re-simulation of a submitted match: the whole point of the envelope.
+///
+/// `check` takes bytes and nothing else — no state, no score, no speed, no clock. It replays the
+/// tape through the same `ichor.arena.tick` / `duel_tick` the game runs, recomputes every
+/// checkpoint, and compares them with the record the submitter sent. Anything the submitter
+/// claims (scores, winner, final hash) is an *input to compare against*, never an input to the
+/// simulation, so a tape cannot describe a state the game could not reach: there is no field to
+/// put one in.
+namespace ichor.verify
+
+/// Verdicts, in the order a caller should care about them.
+pub const VERIFIED: u32 = 0u32
+pub const CORRECTED: u32 = 1u32
+pub const REFUSED: u32 = 2u32
+pub const DIVERGED: u32 = 3u32
+
+pub struct Verdict {
+    /// True when the tape is a valid run of this engine, whatever the submitter claimed.
+    ok: bool
+    /// One of `VERIFIED`, `CORRECTED`, `REFUSED`, `DIVERGED`.
+    kind: u32
+    ticks: u64
+    scores: [i32; 4]
+    winner: u32
+    final_hash: [u8; 32]
+    /// The submitter's own numbers, kept so a discrepancy is visible rather than silent.
+    claimed_scores: [i32; 4]
+    claimed_winner: u32
+    claimed_final: [u8; 32]
+    /// True when the tape ran but the claims did not describe it.
+    discrepancy: bool
+    /// The first checkpoint that disagreed with the record, or `0xffff_ffff_ffff_ffff`.
+    first_bad_tick: u64
+    /// True when the record and the tape produced by it disagree (tampering, not a bad claim).
+    diverged: bool
+    reason: str
+}
+
+pub fn Verdict.kind_of(v: Verdict) -> u32 {
+    v.kind
+}
+
+pub fn Verdict.kind_name(v: Verdict) -> str {
+    if v.kind == VERIFIED { return "verified" }
+    if v.kind == CORRECTED { return "corrected" }
+    if v.kind == REFUSED { return "refused" }
+    "diverged"
+}
+
+pub fn Verdict.ok(v: Verdict) -> bool {
+    v.ok
+}
+
+pub fn Verdict.ticks(v: Verdict) -> u64 {
+    v.ticks
+}
+
+pub fn Verdict.score(v: Verdict, slot: u64) -> i32 {
+    if slot < 4u64 { return v.scores[slot] }
+    0
+}
+
+pub fn Verdict.winner(v: Verdict) -> u32 {
+    v.winner
+}
+
+pub fn Verdict.final_hex(v: Verdict) -> str {
+    ichor.hash.hex32(v.final_hash)
+}
+
+pub fn Verdict.claimed_scores(v: Verdict) -> [i32; 4] {
+    v.claimed_scores
+}
+
+pub fn Verdict.claimed_final_hex(v: Verdict) -> str {
+    ichor.hash.hex32(v.claimed_final)
+}
+
+pub fn Verdict.discrepancy(v: Verdict) -> bool {
+    v.discrepancy
+}
+
+pub fn Verdict.reason(v: Verdict) -> str {
+    v.reason.clone()
+}
+
+pub fn Verdict.first_bad_tick(v: Verdict) -> u64 {
+    v.first_bad_tick
+}
+
+/// Verifies whatever a client sent: a full envelope (duel tapes, or a solo tape with its
+/// checkpoints) or a plain `.ichor` replay file, which the game already writes. The second form is
+/// the older, smaller proof; it carries its own checkpoints and checksum, so it needs only the
+/// claimed score to be compared against.
+pub fn check_any(bytes: [u8], claimed_score: i32) -> Verdict {
+    if ichor.envelope.is_envelope(bytes) {
+        return check(bytes)
+    }
+    check_replay(bytes, claimed_score)
+}
+
+fn check_replay(bytes: [u8], claimed_score: i32) -> Verdict {
+    let outcome = try { ichor.replay.verify(bytes)? }
+    let (div, ticks): (ichor.replay.Divergence, u64) = match outcome {
+        .Ok(v) => v,
+        .Err(e) => return refused(ichor.replay.Bad.message(e)),
+    }
+    let seed: u64 = match (try ichor.replay.seed_of(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let tape: ichor.input.Tape = match (try ichor.replay.tape_of(bytes)) {
+        .Ok(v) => v,
+        .Err(e) => return refused(ichor.replay.Bad.message(e)),
+    }
+    let run: ichor.sim.Outcome = ichor.sim.run(seed, tape, ticks)
+    let scores: [i32; 4] = [
+        ichor.sim.Outcome.score(run, 0u64),
+        ichor.sim.Outcome.score(run, 1u64),
+        ichor.sim.Outcome.score(run, 2u64),
+        ichor.sim.Outcome.score(run, 3u64),
+    ]
+    let winner: u32 = winner_of(scores, 4u64)
+    let final_hash: [u8; 32] = ichor.sim.Outcome.final_hash_of(run)
+    if ichor.replay.Divergence.found(div) {
+        let reason: str = ichor.replay.Divergence.describe(div)
+        return Verdict {
+            ok: false
+            kind: DIVERGED
+            ticks: ichor.replay.Divergence.tick_of(div)
+            scores: scores
+            winner: winner
+            final_hash: final_hash
+            claimed_scores: [claimed_score, 0, 0, 0]
+            claimed_winner: winner
+            claimed_final: final_hash
+            discrepancy: true
+            first_bad_tick: ichor.replay.Divergence.tick_of(div)
+            diverged: true
+            reason: reason
+        }
+    }
+    let claimed: [i32; 4] = [claimed_score, 0, 0, 0]
+    let wrong: bool = claimed_score != scores[0u64]
+    let reason: str = if wrong {
+        let r: str = "the tape simulates to "
+        std.text.push_u64(mut r, scores[0u64].to_u64())
+        r.push(" kill(s) for slot 0; the submitted claim was replaced"
+        )
+        r
+    } else {
+        "every checkpoint and claim matched a fresh native run"
+    }
+    Verdict {
+        ok: true
+        kind: if wrong { CORRECTED } else { VERIFIED }
+        ticks: ichor.sim.Outcome.tick(run)
+        scores: scores
+        winner: winner
+        final_hash: final_hash
+        claimed_scores: claimed
+        claimed_winner: winner
+        claimed_final: final_hash
+        discrepancy: wrong
+        first_bad_tick: 0xffff_ffff_ffff_ffffu64
+        diverged: false
+        reason: reason
+    }
+}
+
+fn refused(reason: str) -> Verdict {
+    Verdict {
+        ok: false
+        kind: REFUSED
+        ticks: 0u64
+        scores: [0, 0, 0, 0]
+        winner: 0xffff_ffffu32
+        final_hash: [0u8; 32]
+        claimed_scores: [0, 0, 0, 0]
+        claimed_winner: 0xffff_ffffu32
+        claimed_final: [0u8; 32]
+        discrepancy: false
+        first_bad_tick: 0xffff_ffff_ffff_ffffu64
+        diverged: false
+        reason: reason.clone()
+    }
+}
+
+fn winner_of(scores: [i32; 4], players: u64) -> u32 {
+    let best: i32 = scores[0u64]
+    let at: u32 = 0u32
+    let i: u64 = 1u64
+    let tie: bool = false
+    while i < players {
+        if scores[i] > best {
+            best = scores[i]
+            at = i.to_u32()
+            tie = false
+        } else if scores[i] == best {
+            tie = true
+        }
+        i += 1u64
+    }
+    if tie { 0xffff_ffffu32 } else { at }
+}
+
+fn hex_prefix(h: [u8; 32]) -> str {
+    let full: str = ichor.hash.hex32(h)
+    full[0u64..16u64].clone()
+}
+
+/// Re-simulates `bytes` and returns the verdict. Never fails: a malformed envelope is a refusal
+/// with a reason, because the caller is a network edge that has to answer something either way.
+pub fn check(bytes: [u8]) -> Verdict {
+    let parsed = try { ichor.envelope.parse(bytes)? }
+    let env: ichor.envelope.Parsed = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return refused(ichor.envelope.Bad.message(e)),
+    }
+    let claims: ichor.envelope.Claims = env.claims
+    let ticks: u64 = env.ticks
+    if env.lane0.len() < ticks {
+        return refused("tape is shorter than the tick count it claims")
+    }
+
+    let solo: bool = env.kind == ichor.envelope.KIND_SOLO
+    let a: ichor.arena.Arena = if solo { ichor.arena.start(env.seed) } else { ichor.arena.start_duel(env.seed) }
+    let expected_cps: u64 = 1u64 + ticks / ichor.hash.HASH_INTERVAL
+    let first_bad: u64 = 0xffff_ffff_ffff_ffffu64
+    let bad_expected: [u8; 32] = [0u8; 32]
+    let bad_actual: [u8; 32] = [0u8; 32]
+    let seen: u64 = 0u64
+
+    // Checkpoint zero: the opening state, which the client records before its first tick.
+    let open: [u8; 32] = ichor.hash.world(a)
+    if env.cps.len() > 0u64 && first_bad == 0xffff_ffff_ffff_ffffu64 {
+        if env.cps[0u64].hash != open {
+            first_bad = 0u64
+            bad_expected = env.cps[0u64].hash
+            bad_actual = open
+        }
+        seen = 1u64
+    }
+
+    let t: u64 = 0u64
+    while t < ticks {
+        if solo {
+            ichor.arena.tick(mut a, env.lane0[t])
+        } else {
+            ichor.arena.duel_tick(mut a, env.lane0[t], env.lane1[t])
+        }
+        let now: u64 = ichor.arena.tick_of(a)
+        if now % ichor.hash.HASH_INTERVAL == 0u64 {
+            open = ichor.hash.world(a)
+            if first_bad == 0xffff_ffff_ffff_ffffu64 && seen < env.cps.len() {
+                if env.cps[seen].tick != now {
+                    first_bad = now
+                    bad_expected = env.cps[seen].hash
+                    bad_actual = open
+                } else if env.cps[seen].hash != open {
+                    first_bad = now
+                    bad_expected = env.cps[seen].hash
+                    bad_actual = open
+                } else {
+                    seen += 1u64
+                }
+            }
+        }
+        t += 1u64
+    }
+
+    let players: u64 = if solo { 4u64 } else { 2u64 }
+    let final_hash: [u8; 32] = ichor.hash.world(a)
+    let scores: [i32; 4] = [
+        ichor.arena.score(a, 0u64),
+        ichor.arena.score(a, 1u64),
+        ichor.arena.score(a, 2u64),
+        ichor.arena.score(a, 3u64),
+    ]
+    let winner: u32 = winner_of(scores, players)
+
+    if first_bad != 0xffff_ffff_ffff_ffffu64 {
+        let reason: str = "checkpoint at tick "
+        std.text.push_u64(mut reason, first_bad)
+        reason.push(" does not match the tape (recorded ")
+        reason.push(hex_prefix(bad_expected))
+        reason.push(", recomputed ")
+        reason.push(hex_prefix(bad_actual))
+        reason.push(")")
+        return Verdict {
+            ok: false
+            kind: DIVERGED
+            ticks: ichor.arena.tick_of(a)
+            scores: scores
+            winner: winner
+            final_hash: final_hash
+            claimed_scores: claims.scores
+            claimed_winner: claims.winner
+            claimed_final: claims.final_hash
+            discrepancy: true
+            first_bad_tick: first_bad
+            diverged: true
+            reason: reason
+        }
+    }
+    if env.cps.len() != expected_cps {
+        let reason: str = "checkpoint record has "
+        std.text.push_u64(mut reason, env.cps.len())
+        reason.push(" entries but this tape produces ")
+        std.text.push_u64(mut reason, expected_cps)
+        return refused(reason)
+    }
+
+    // The tape ran clean. Now: do the claims describe it?
+    let wrong: bool = claims.final_hash != final_hash || claims.winner != winner
+    let s: u64 = 0u64
+    while s < 4u64 {
+        if claims.scores[s] != scores[s] { wrong = true }
+        s += 1u64
+    }
+    let verdict: u32 = if wrong { CORRECTED } else { VERIFIED }
+    let reason: str = if wrong {
+        let r: str = "the tape simulates to "
+        std.text.push_u64(mut r, scores[0u64].to_u64())
+        r.push(" for slot 0 and a final hash of ")
+        r.push(hex_prefix(final_hash))
+        r.push("; the submitted claim disagreed and was replaced")
+        r
+    } else {
+        "every checkpoint and claim matched a fresh native run"
+    }
+    Verdict {
+        ok: true
+        kind: verdict
+        ticks: ichor.arena.tick_of(a)
+        scores: scores
+        winner: winner
+        final_hash: final_hash
+        claimed_scores: claims.scores
+        claimed_winner: claims.winner
+        claimed_final: claims.final_hash
+        discrepancy: wrong
+        first_bad_tick: 0xffff_ffff_ffff_ffffu64
+        diverged: false
+        reason: reason
+    }
+}

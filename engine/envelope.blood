@@ -1,0 +1,300 @@
+/// The verifiable-play envelope: one self-contained blob that a stranger can check.
+///
+/// A claim about a match is worth nothing unless the claim *is* the tape. So the envelope carries
+/// the inputs and nothing the simulation would have produced, plus the claims it makes about them
+/// (scores, winner, final hash) and the checkpoint record the client saw. A verifier re-simulates
+/// from the seed and the tape, recomputes every checkpoint, and compares — the claims are the only
+/// thing it can disagree with, and disagreement is reported, never believed.
+///
+/// Layout (little-endian):
+///
+/// ```text
+/// magic "ICHOR-ENV"          8
+/// envelope_version  u32      4     1
+/// kind              u32      4     0 = solo (one tape), 1 = duel (two tapes)
+/// engine_version    u32      4
+/// tick_hz           u32      4
+/// seed              u64      8
+/// ticks             u64      8
+/// lanes             u32      4     1 or 2, must agree with kind
+/// claimed scores    i32 x 4  16    slot 0..3
+/// claimed winner    u32      4     0..3, or 0xffff_ffff for a draw
+/// claimed final     [u8;32]  32
+/// cp_count          u32      4
+/// replay_bytes      u32      4     kind 0 only: an embedded .ichor replay
+/// lane0_words       u64      8
+/// lane1_words       u64      8     kind 1 only
+/// payload                    ...   replay bytes, then lane0 u32s, then lane1 u32s,
+///                                  then cp_count * (u64 tick, [u8;32] hash)
+/// trailer           [u8;32]  32    BLAKE3 of everything above
+/// ```
+namespace ichor.envelope
+
+pub const MAGIC: [u8; 8] = [73u8, 67u8, 72u8, 79u8, 82u8, 45u8, 69u8, 78u8]
+pub const VERSION: u32 = 1u32
+pub const KIND_SOLO: u32 = 0u32
+pub const KIND_DUEL: u32 = 1u32
+pub const HEADER_BYTES: u64 = 120u64
+
+/// The largest match a verifier will replay: 60 Hz for about eleven minutes, ~0.5 s of work.
+pub const MAX_TICKS: u64 = 40_000u64
+
+/// The most checkpoints an envelope may carry (one per 16 ticks, with slack).
+pub const MAX_CHECKPOINTS: u64 = MAX_TICKS / 8u64
+
+/// Does this blob start with the 8-byte envelope magic? Both formats begin "ICHOR-", so the whole
+/// magic has to be compared: a replay taken for an envelope (or the reverse) fails confusingly.
+pub fn is_envelope(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bytes[i] != MAGIC[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub struct Bad {
+    what: str
+}
+
+pub fn Bad.message(e: Bad) -> str {
+    e.what.clone()
+}
+
+/// One checkpoint the submitting client recorded, as it claims it saw it.
+pub struct Cp {
+    pub tick: u64
+    pub hash: [u8; 32]
+}
+
+/// What the submitter says happened. Never trusted, always compared.
+pub struct Claims {
+    pub scores: [i32; 4]
+    pub winner: u32
+    pub final_hash: [u8; 32]
+}
+
+pub fn Claims.none() -> Claims {
+    Claims { scores: [0, 0, 0, 0], winner: 0xffff_ffffu32, final_hash: [0u8; 32] }
+}
+
+pub struct Parsed {
+    pub kind: u32
+    pub engine_version: u32
+    pub tick_hz: u32
+    pub seed: u64
+    pub ticks: u64
+    pub lanes: u32
+    pub claims: Claims
+    pub cps: Vec<Cp>
+    pub lane0: Vec<u32>
+    pub lane1: Vec<u32>
+    pub replay: Vec<u8>
+}
+
+fn push_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+fn u32_at(b: [u8], off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v |= b[off + i].to_u32() << (i * 8u64).to_u32()
+        i += 1u64
+    }
+    v
+}
+
+fn u64_at(b: [u8], off: u64) -> u64 {
+    u32_at(b, off).to_u64() | (u32_at(b, off + 4u64).to_u64() << 32u64)
+}
+
+fn body_of(kind: u32, engine_version: u32, tick_hz: u32, seed: u64, ticks: u64, lanes: u32,
+           claims: Claims, replay: [u8], lane0: [u32], lane1: [u32], cps: Vec<Cp>) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        HEADER_BYTES + replay.len + (lane0.len() + lane1.len()) * 4u64 + cps.len() * 40u64 + 64u64,
+    )
+    b.push_bytes(MAGIC)
+    push_u32(mut b, VERSION)
+    push_u32(mut b, kind)
+    push_u32(mut b, engine_version)
+    push_u32(mut b, tick_hz)
+    b.push_u64_le(seed)
+    b.push_u64_le(ticks)
+    push_u32(mut b, lanes)
+    let s: u64 = 0u64
+    while s < 4u64 {
+        push_u32(mut b, claims.scores[s].to_u32())
+        s += 1u64
+    }
+    push_u32(mut b, claims.winner)
+    b.push_bytes(claims.final_hash)
+    push_u32(mut b, cps.len().to_u32())
+    push_u32(mut b, replay.len().to_u32())
+    b.push_u64_le(lane0.len())
+    b.push_u64_le(lane1.len())
+    b.push_bytes(replay)
+    let i: u64 = 0u64
+    while i < lane0.len() {
+        push_u32(mut b, lane0[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < lane1.len() {
+        push_u32(mut b, lane1[j])
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < cps.len() {
+        b.push_u64_le(cps[k].tick)
+        b.push_bytes(cps[k].hash)
+        k += 1u64
+    }
+    b
+}
+
+/// A solo run's envelope, carrying the `.ichor` replay so a viewer can also play it back.
+pub fn encode_solo(seed: u64, ticks: u64, replay: [u8], lane0: [u32], cps: Vec<Cp>, claims: Claims) -> Vec<u8> {
+    let b: std.bytes.Bytes = body_of(
+        KIND_SOLO, ichor.sim.ENGINE_VERSION, ichor.sim.TICK_HZ, seed, ticks, 1u32,
+        claims, replay, lane0, [], cps,
+    )
+    let trailer: [u8; 32] = std.hash.blake3(b.view_of())
+    b.push_bytes(trailer)
+    let out: Vec<u8> = []
+    out.push_bytes(b.view_of())
+    out
+}
+
+/// A duel's envelope: both tapes, so a verifier reproduces the merged match without the relay.
+pub fn encode_duel(seed: u64, ticks: u64, lane0: [u32], lane1: [u32], cps: Vec<Cp>, claims: Claims) -> Vec<u8> {
+    let b: std.bytes.Bytes = body_of(
+        KIND_DUEL, ichor.sim.ENGINE_VERSION, ichor.sim.TICK_HZ, seed, ticks, 2u32,
+        claims, [], lane0, lane1, cps,
+    )
+    let trailer: [u8; 32] = std.hash.blake3(b.view_of())
+    b.push_bytes(trailer)
+    let out: Vec<u8> = []
+    out.push_bytes(b.view_of())
+    out
+}
+
+fn copy_words(bytes: [u8], off: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(u32_at(bytes, off + i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+/// Structural validation and decoding. Refuses rather than guesses: every refusal below is a
+/// reason a stranger can read, and none of them runs the simulation.
+pub fn parse(bytes: [u8]) -> Parsed fails { Bad } {
+    if bytes.len() < HEADER_BYTES + 32u64 {
+        fail Bad { what: "envelope is shorter than its header" }
+    }
+    let magic_ok: bool = bytes[0u64] == MAGIC[0] && bytes[1u64] == MAGIC[1] && bytes[2u64] == MAGIC[2]
+        && bytes[3u64] == MAGIC[3] && bytes[4u64] == MAGIC[4] && bytes[5u64] == MAGIC[5]
+        && bytes[6u64] == MAGIC[6] && bytes[7u64] == MAGIC[7]
+    if !magic_ok { fail Bad { what: "not an Ichor envelope (bad magic)" } }
+    let body_end: u64 = bytes.len() - 32u64
+    let trailer: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if trailer[i] != bytes[body_end + i] {
+            fail Bad { what: "envelope checksum does not match its contents" }
+        }
+        i += 1u64
+    }
+    let version: u32 = u32_at(bytes, 8u64)
+    if version != VERSION {
+        fail Bad { what: "envelope version is not the one this verifier reads" }
+    }
+    let kind: u32 = u32_at(bytes, 12u64)
+    if kind != KIND_SOLO && kind != KIND_DUEL {
+        fail Bad { what: "envelope kind is neither solo nor duel" }
+    }
+    let engine_version: u32 = u32_at(bytes, 16u64)
+    let tick_hz: u32 = u32_at(bytes, 20u64)
+    let seed: u64 = u64_at(bytes, 24u64)
+    let ticks: u64 = u64_at(bytes, 32u64)
+    let lanes: u32 = u32_at(bytes, 40u64)
+    if lanes != (if kind == KIND_SOLO { 1u32 } else { 2u32 }) {
+        fail Bad { what: "lane count does not match the envelope kind" }
+    }
+    if ticks > MAX_TICKS { fail Bad { what: "tick count is above what this verifier will replay" } }
+    if engine_version != ichor.sim.ENGINE_VERSION {
+        fail Bad { what: "envelope was written by a different engine version" }
+    }
+    if tick_hz != ichor.sim.TICK_HZ {
+        fail Bad { what: "envelope was written for a different tick rate" }
+    }
+    let scores: [i32; 4] = [0, 0, 0, 0]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        scores[s] = u32_at(bytes, 44u64 + s * 4u64).to_i32()
+        s += 1u64
+    }
+    let winner: u32 = u32_at(bytes, 60u64)
+    let final_hash: [u8; 32] = [0u8; 32]
+    let f: u64 = 0u64
+    while f < 32u64 {
+        final_hash[f] = bytes[64u64 + f]
+        f += 1u64
+    }
+    let cp_count: u64 = u32_at(bytes, 96u64).to_u64()
+    if cp_count > MAX_CHECKPOINTS {
+        fail Bad { what: "checkpoint record is longer than this verifier accepts" }
+    }
+    let replay_bytes: u64 = u32_at(bytes, 100u64).to_u64()
+    let lane0_words: u64 = u64_at(bytes, 104u64)
+    let lane1_words: u64 = u64_at(bytes, 112u64)
+    if lane0_words > MAX_TICKS || lane1_words > MAX_TICKS {
+        fail Bad { what: "tape is longer than this verifier accepts" }
+    }
+    if kind == KIND_DUEL && lane0_words != lane1_words {
+        fail Bad { what: "the two duel tapes are different lengths, so they cannot be one match" }
+    }
+    let expected: u64 = HEADER_BYTES + replay_bytes + (lane0_words + lane1_words) * 4u64 + cp_count * 40u64
+    if expected != body_end {
+        fail Bad { what: "envelope payload is truncated or has trailing bytes" }
+    }
+    let words_off: u64 = HEADER_BYTES + replay_bytes
+    let lane0: Vec<u32> = copy_words(bytes, words_off, lane0_words)
+    let lane1: Vec<u32> = copy_words(bytes, words_off + lane0_words * 4u64, lane1_words)
+    let cp_off: u64 = words_off + (lane0_words + lane1_words) * 4u64
+    let cps: Vec<Cp> = Vec.with_capacity<Cp>(cp_count)
+    let k: u64 = 0u64
+    while k < cp_count {
+        let at: u64 = cp_off + k * 40u64
+        let h: [u8; 32] = [0u8; 32]
+        let hb: u64 = 0u64
+        while hb < 32u64 {
+            h[hb] = bytes[at + 8u64 + hb]
+            hb += 1u64
+        }
+        cps.push(Cp { tick: u64_at(bytes, at), hash: h })
+        k += 1u64
+    }
+    let replay: Vec<u8> = []
+    if replay_bytes > 0u64 {
+        replay.push_bytes(bytes[HEADER_BYTES..HEADER_BYTES + replay_bytes])
+    }
+    Parsed {
+        kind: kind
+        engine_version: engine_version
+        tick_hz: tick_hz
+        seed: seed
+        ticks: ticks
+        lanes: lanes
+        claims: Claims { scores: scores, winner: winner, final_hash: final_hash }
+        cps: cps
+        lane0: lane0
+        lane1: lane1
+        replay: replay
+    }
+}
