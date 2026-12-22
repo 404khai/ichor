@@ -10,3 +10,6 @@ dist/
 # Native CLI and relay binaries
 ichor
 ichor-relay
+
+# The board journal written by the relay
+ichor-data/
