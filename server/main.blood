@@ -685,6 +685,33 @@ pub fn serve(move listener: std.os.Fd, assets: Assets, mut store: ichor.relay.st
     }
 }
 
+/// Prints one block a person or a script can read, and exits non-zero unless the blob holds up.
+fn verify_file(path: str, claimed: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let verdict: ichor.verify.Verdict = ichor.verify.check_any(bytes.view_of(), claimed.to_i32())
+    let kind: str = ichor.verify.Verdict.kind_name(verdict)
+    let kills: str = ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str(kind)
+    out.push_str("  ")
+    out.push_str(path)
+    out.push_str("\n  tick ")
+    out.push_u64(ichor.verify.Verdict.ticks(verdict))
+    out.push_str(" - kills ")
+    std.text.push_u64(mut kills, ichor.verify.Verdict.score(verdict, 0u64).to_u32().to_u64())
+    out.push_str(kills)
+    out.push_str(" - final world ")
+    out.push_str(ichor.verify.Verdict.final_hex(verdict))
+    out.push_str("\n  ")
+    out.push_str(ichor.verify.Verdict.reason(verdict))
+    out.push_str("\n")
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+    let kind_id: u32 = ichor.verify.Verdict.kind_of(verdict)
+    if kind_id == ichor.verify.REFUSED || kind_id == ichor.verify.DIVERGED {
+        std.sys.Process.exit(1u8)
+    }
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     let args: Vec<str> = std.os.args()
     let port: u16 = 8099u16
@@ -692,6 +719,8 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     let data: str = "ichor-data"
     let mint_dir: str = ""
     let mint_at: u64 = 0u64
+    let verify_path: str = ""
+    let verify_at: u64 = 0u64
     let i: u64 = 0u64
     while i < args.len() {
         if args[i] == "--port" && i + 1u64 < args.len() {
@@ -704,8 +733,22 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
         } else if args[i] == "--mint" && i + 1u64 < args.len() {
             mint_dir = args[i + 1u64].clone()
             mint_at = i
+        } else if args[i] == "--verify" && i + 1u64 < args.len() {
+            verify_path = args[i + 1u64].clone()
+            verify_at = i
         }
         i += 1u64
+    }
+    // `--verify FILE [claimed]`: the whole check, standalone. No socket, no board, no journal, so
+    // any blob a player downloads can be judged with this one command: the board is convenience,
+    // not authority.
+    if verify_path.len() > 0u64 {
+        let claimed: u64 = if args.len() > verify_at + 2u64 {
+            std.num.parse_u64(args[verify_at + 2u64]) ?? 0u64
+        } else {
+            0u64
+        }
+        return verify_file(verify_path, claimed)?
     }
     // `--mint DIR [seed] [ticks]`: write an honest envelope and four forgeries, then exit. The
     // board's adversarial cases are reproducible by hand this way, against a real relay.

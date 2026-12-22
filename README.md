@@ -128,6 +128,18 @@ The answer is one of four verdicts, and the second two are the interesting ones:
 checkpoints, so there is nothing to catch — but there is also nothing to gain: the row on the board
 shows the kills the tape earns, and `"discrepancy": true` says the client tried.
 
+Anyone can judge a replay without a relay or a browser:
+
+```sh
+$ ichor-relay --verify replay.env
+verified  replay.env
+  tick 3000 - kills 2 - final world 01e5a8c5…9db1
+  every checkpoint and claim matched a fresh native run
+```
+
+It exits non-zero on `diverged` or `refused`, so it drops into CI, and it is the claim the
+leaderboard makes in its own copy: the board is convenience, the check is the authority.
+
 `./ichor-relay --mint <dir> [seed] [ticks]` writes the six blobs this is tested against — honest,
 forged score, one replaced input word, a different engine version, a truncated file, and an honest
 duel — so anyone can attack a running relay by hand. `server/relay_tests.blood` drives the same
