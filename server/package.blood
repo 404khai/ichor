@@ -1,0 +1,6 @@
+Package {
+    name: "ichor-relay"
+    version: "0.1.0"
+    entry: "ichor.relay.main"
+    deps: [Dep { name: "ichor", source: .Path { path: "../engine" } }]
+}

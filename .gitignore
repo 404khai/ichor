@@ -7,5 +7,6 @@ dist/
 # Local debris
 *.ppm
 
-# Native CLI binary
+# Native CLI and relay binaries
 ichor
+ichor-relay

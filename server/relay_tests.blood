@@ -1,0 +1,398 @@
+namespace ichor.relay_tests
+
+fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b
+}
+
+test "content-length is read from a request head" {
+    let head: std.bytes.Bytes = bytes_of("POST /api/r1/tape/0?from=4 HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n")
+    assert ichor.relay.content_length(head.view_of()) == 8u64
+    let none: std.bytes.Bytes = bytes_of("GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert ichor.relay.content_length(none.view_of()) == 0u64
+}
+
+test "a tape window is stored and read back verbatim" {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let room: u64 = match ichor.relay.Relay.open(mut r, "abc-1") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let words: [u8] = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let head: u64 = ichor.relay.Relay.put_tape(mut r, room, 1u8, 3u64, words)
+    assert head == 5u64
+    assert ichor.relay.Relay.tape_len(r, room, 1u8) == 5u64
+    assert ichor.relay.Relay.tape_len(r, room, 0u8) == 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let n: u64 = ichor.relay.Relay.read_tape(r, room, 1u8, 3u64, mut out)
+    assert n == 2u64
+    assert out.len() == 8u64
+    assert out.byte(0u64) == 1u8
+    assert out.byte(4u64) == 2u8
+    let none: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    assert ichor.relay.Relay.read_tape(r, room, 1u8, 9u64, mut none) == 0u64
+    assert none.len() == 0u64
+    assert ichor.relay.Relay.peers(r, room) == 1u64
+}
+
+test "checkpoint records round-trip through the other-peer slot" {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let room: u64 = match ichor.relay.Relay.open(mut r, "rec") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    rec.push_bytes([240u8, 1u8, 0u8, 0u8])
+    while rec.len() < 36u64 {
+        rec.push_byte(7u8)
+    }
+    assert ichor.relay.Relay.put_hash(mut r, room, 0u8, rec.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    assert ichor.relay.Relay.read_other_hash(r, room, 1u8, mut out)
+    assert out.len() == 36u64
+    assert out.byte(0u64) == 240u8
+    assert out.byte(3u64) == 0u8
+    assert out.byte(4u64) == 7u8
+    let empty: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    assert !ichor.relay.Relay.read_other_hash(r, room, 0u8, mut empty)
+    assert empty.len() == 36u64
+    assert ichor.relay.Relay.peers(r, room) == 1u64
+}
+
+test "every route answers with a status line" {
+    let r: ichor.relay.Relay = ichor.relay.Relay.new()
+    let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    page.push_str("<html></html>")
+    let assets: ichor.relay.Assets = ichor.relay.Assets {
+        index: page.clone(),
+        replay: page.clone(),
+        js: page.clone(),
+        wasm: page,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let empty_path: std.bytes.Bytes = bytes_of("")
+    ichor.relay.handle(mut r, "GET", "/", "", empty_path.view_of(), mut out, assets)
+    assert starts_with(out.view_of(), "HTTP/1.1 200 OK")
+    let miss: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    ichor.relay.handle(mut r, "GET", "/nope", "", empty_path.view_of(), mut miss, assets)
+    assert starts_with(miss.view_of(), "HTTP/1.1 404 Not Found")
+}
+
+fn starts_with(hay: [u8], prefix: str) -> bool {
+    let pb: std.bytes.Bytes = bytes_of(prefix)
+    let p: [u8] = pb.view_of()
+    if hay.len() < p.len() { return false }
+    let i: u64 = 0u64
+    while i < p.len() {
+        if hay[i] != p[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "query parameters are read as numbers" {
+    assert ichor.relay.query_u64("from=42", "from") == 42u64
+    assert ichor.relay.query_u64("a=1&from=7&b=2", "from") == 7u64
+    assert ichor.relay.query_u64("a=1", "from") == 0u64
+}
+
+// ---- the loopback proof: two peers, the real relay, a real socket --------------------------
+
+const DELAY: u64 = ichor.net.INPUT_DELAY
+const HASH_EVERY: u64 = ichor.hash.HASH_INTERVAL
+
+fn stub_assets() -> ichor.relay.Assets {
+    let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    page.push_str("<html></html>")
+    ichor.relay.Assets {
+        index: page.clone(),
+        replay: page.clone(),
+        js: page.clone(),
+        wasm: page,
+    }
+}
+
+/// A deterministic input tape for one peer, the same shape the game records.
+fn tape_of(seed: u64, length: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(length)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
+    let i: u64 = 0u64
+    while i < length {
+        let dir: u8 = ((i / 23u64) % 8u64).to_u8() + 1u8
+        let aim: u16 = ichor.rng.Stream.below(mut s, 256u32).to_u16()
+        let fire: bool = ichor.rng.Stream.below(mut s, 100u32) < 55u32
+        let dash: bool = ichor.rng.Stream.below(mut s, 100u32) < 4u32
+        out.push(ichor.input.pack(dir, aim, fire, dash, false, false))
+        i += 1u64
+    }
+    out
+}
+
+/// One peer as the network sees it: its arena, its lockstep session, and what it has synced.
+struct Peer {
+    slot: u8
+    arena: ichor.arena.Arena
+    session: ichor.net.Session
+    input: Vec<u32>
+    sent: u64
+    got: u64
+    link: bool
+    stalls: u64
+    hashes: Vec<str>
+    ticks: Vec<u64>
+    peer_hash_tick: u64
+    peer_hash: str
+}
+
+fn Peer.new(slot: u8, seed: u64, length: u64) -> Peer {
+    Peer {
+        slot: slot,
+        arena: ichor.arena.start_duel(seed),
+        session: ichor.net.Session.new(slot),
+        input: tape_of(seed ^ (0x1111u64 * (slot.to_u64() + 1u64)), length),
+        sent: 0u64,
+        got: 0u64,
+        link: true,
+        stalls: 0u64,
+        hashes: [],
+        ticks: [],
+        peer_hash_tick: 0u64,
+        peer_hash: "",
+    }
+}
+
+/// Seeds the first `DELAY` decisions, which the host makes at join time before tick 0 runs.
+fn Peer.seed(mut p: Peer) {
+    let t: u64 = 0u64
+    while t < DELAY && t < p.input.len() {
+        ichor.net.Session.fill_local(mut p.session, t, p.input[t])
+        t += 1u64
+    }
+}
+
+/// Decides the input `DELAY` ticks ahead and pushes the not-yet-uploaded tail.
+fn Peer.upload(mut p: Peer, port: u16, room: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    // Fill every tick between the tape head and the decision horizon, in order: a peer that
+    // catches up several ticks in one frame must not leave a hole for the padding to fill.
+    let ahead: u64 = ichor.net.Session.next_tick(p.session) + DELAY
+    let t: u64 = ichor.net.Session.local_len(p.session)
+    while t <= ahead && t < p.input.len() {
+        ichor.net.Session.fill_local(mut p.session, t, p.input[t])
+        t += 1u64
+    }
+    let tail: [u32] = ichor.net.Session.local_from(p.session, p.sent)
+    if tail.len() > 0u64 {
+        let head: u64 = ichor.relay.push_tape(port, room, p.slot, p.sent, tail)?
+        if head > p.sent { p.sent = head }
+    }
+}
+
+/// Fetches whatever of the peer's tape has not arrived yet.
+fn Peer.download(mut p: Peer, port: u16, room: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let other: u8 = if p.slot == 0u8 { 1u8 } else { 0u8 }
+    let words: Vec<u32> = ichor.relay.pull_tape(port, room, other, p.got)?
+    if words.len() > 0u64 {
+        ichor.net.Session.deliver(mut p.session, p.got, words.view_of())
+        p.got += words.len()
+    }
+}
+
+/// Publishes this peer's checkpoint and reads the other's, recording any disagreement.
+fn Peer.swap_hash(mut p: Peer, port: u16, room: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let t: u64 = ichor.arena.tick_of(p.arena)
+    let raw: [u8; 32] = ichor.hash.world(p.arena)
+    let _ = ichor.relay.push_hash(port, room, p.slot, t, raw)?
+    let other: u8 = if p.slot == 0u8 { 1u8 } else { 0u8 }
+    match ichor.relay.pull_hash(port, room, other)? {
+        .Some(rec) => {
+            p.peer_hash_tick = rec.0
+            p.peer_hash = ichor.hash.hex32(rec.1)
+        },
+        .None => {},
+    }
+}
+
+/// Runs one client forward: sync, then execute at most `budget` ticks, noting each checkpoint.
+fn Peer.step(mut p: Peer, port: u16, room: str, budget: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ran: u64 = 0u64
+    while ran < budget {
+        if !ichor.net.Session.advance(mut p.session, mut p.arena) {
+            p.stalls += 1u64
+            return
+        }
+        ran += 1u64
+        let t: u64 = ichor.arena.tick_of(p.arena)
+        if t % HASH_EVERY == 0u64 {
+            p.hashes.push(ichor.hash.world_hex(p.arena))
+            p.ticks.push(t)
+            Peer.swap_hash(mut p, port, room)?
+        }
+    }
+}
+
+fn same_checkpoints(a: Peer, b: Peer) -> bool {
+    if a.hashes.len() != b.hashes.len() { 
+        dbg(a.hashes.len())
+        dbg(b.hashes.len())
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.hashes.len() {
+        if a.ticks[i] != b.ticks[i] || a.hashes[i] != b.hashes[i] {
+            dbg(i)
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The whole two-peer match over the relay's sockets: uploads, downloads, a peer that drops
+/// offline for forty frames, and a final replay of the tapes the relay kept.
+fn match_over_relay(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let seed: u64 = 5150u64
+    let frames: u64 = 480u64
+    let p0: Peer = Peer.new(0u8, seed, frames + DELAY + 64u64)
+    let p1: Peer = Peer.new(1u8, seed, frames + DELAY + 64u64)
+    let net: ichor.rng.Stream = ichor.rng.Stream.new(seed ^ 0x9e37u64)
+    Peer.seed(mut p0)
+    Peer.seed(mut p1)
+
+    let f: u64 = 0u64
+    while f < frames {
+        // The link drops deliveries often and jitters what it does deliver.
+        let drop: u32 = ichor.rng.Stream.below(mut net, 100u32)
+        let late: u32 = ichor.rng.Stream.below(mut net, 100u32)
+        if f == 120u64 { p1.link = false }
+        let reconnected: bool = f == 160u64
+        if reconnected { p1.link = true }
+
+        if p0.link {
+            Peer.upload(mut p0, port, "loop")?
+            if drop < 40u32 || late < 25u32 {
+                Peer.download(mut p0, port, "loop")?
+            }
+            Peer.step(mut p0, port, "loop", 1u64)?
+        }
+        if p1.link {
+            Peer.upload(mut p1, port, "loop")?
+            if drop < 55u32 || late < 25u32 {
+                Peer.download(mut p1, port, "loop")?
+            }
+            Peer.step(mut p1, port, "loop", if reconnected { 12u64 } else { 1u64 })?
+        }
+        f += 1u64
+    }
+
+    // Drain: both peers run out the taped input they already hold.
+    let drain: u64 = 0u64
+    while drain < 200u64 {
+        Peer.upload(mut p0, port, "loop")?
+        Peer.download(mut p0, port, "loop")?
+        Peer.step(mut p0, port, "loop", 8u64)?
+        Peer.upload(mut p1, port, "loop")?
+        Peer.download(mut p1, port, "loop")?
+        Peer.step(mut p1, port, "loop", 8u64)?
+        if ichor.arena.tick_of(p0.arena) == ichor.arena.tick_of(p1.arena) {
+            break
+        }
+        drain += 1u64
+    }
+
+    // The link really did stall the reconnecting peer, and the checkpoints still agree.
+    assert p1.stalls > 0u64
+    assert ichor.arena.tick_of(p0.arena) >= 400u64
+    assert ichor.arena.tick_of(p0.arena) == ichor.arena.tick_of(p1.arena)
+    assert ichor.hash.world_hex(p0.arena) == ichor.hash.world_hex(p1.arena)
+    assert same_checkpoints(p0, p1)
+    assert p0.hashes.len() >= 20u64
+    // The relay stored both tapes, so a fresh client replays them to the same world.
+    let final_tick: u64 = ichor.arena.tick_of(p0.arena)
+    let replay: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let t: u64 = 0u64
+    while t < final_tick {
+        ichor.arena.duel_tick(mut replay, p0.input[t], p1.input[t])
+        t += 1u64
+    }
+    assert ichor.arena.tick_of(replay) == final_tick
+    assert ichor.hash.world_hex(replay) == ichor.hash.world_hex(p0.arena)
+    true
+}
+
+/// Publishes the relay's bound port to the thread that runs the match (1 means "no listener").
+fn publish_port(slot: u64, port: u16) {
+    std.hot.with_box_mut<u16, ()>(slot, |mut v: u16| { v = port })
+}
+
+fn read_port(slot: u64) -> u16 {
+    std.hot.with_box<u16, u16>(slot, |v: u16| -> u16 { v })
+}
+
+test "two peers agree over the real relay through loss and a reconnect" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The relay runs on the pool thread and the match on this one: the listener is linear, so
+        // it can only be opened where it is used, and the port comes back through a shared box.
+        let slot: u64 = std.hot.box_new_shared<u16>(0u16)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let agreed: bool = scope {
+            let server: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let listening: Option<std.os.Fd> = try {
+                    Option.Some(std.sys.Net.listen(
+                        std.sys.SocketAddr.localhost(0),
+                        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+                    )?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match listening {
+                    .Some(listener) => {
+                        let bound: u16 = match (try std.sys.Net.local_port(listener)) {
+                            .Ok(p) => p,
+                            .Err(_) => 0u16,
+                        }
+                        publish_port(slot, bound)
+                                            match (try ichor.relay.serve(move listener, stub_assets(), stop)) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                    },
+                    .None => {
+                        publish_port(slot, 1u16)
+                        false
+                    },
+                }
+            }
+
+            let port: u16 = 0u16
+            while port == 0u16 {
+                port = read_port(slot)
+                if port == 1u16 { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+            }
+
+            let agreed_here: bool = if port == 1u16 {
+                false
+            } else {
+                match (try match_over_relay(port)) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        dbg(e.kind)
+                        false
+                    },
+                }
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            agreed_here
+        }
+        std.hot.box_drop<u16>(slot)
+        assert agreed
+    }
+}

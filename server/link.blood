@@ -1,0 +1,176 @@
+/// The relay's wire protocol, from the client side: one request per connection.
+///
+/// The browser speaks the same three calls in `ichor.js`. Keeping a native copy here is what lets
+/// the loopback test drive the real server over real sockets instead of a mock.
+namespace ichor.relay
+
+/// The largest answer the client reads (a full tape is 16 KiB).
+pub const MAX_ANSWER: u64 = 262_144u64
+
+const ANSWER_SPLIT: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+
+/// One parsed answer: status code and body.
+pub struct Answer {
+    status: u16
+    body: std.bytes.Bytes
+}
+
+pub fn status_of(a: Answer) -> u16 {
+    a.status
+}
+
+pub fn body_of(a: Answer) -> [u8] {
+    a.body.view_of()
+}
+
+/// The body as little-endian `u32` words.
+pub fn words_of(a: Answer) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(a.body.len() / 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 < a.body.len() {
+        let v: u32 = a.body.byte(i).to_u32()
+            | (a.body.byte(i + 1u64).to_u32() << 8u32)
+            | (a.body.byte(i + 2u64).to_u32() << 16u32)
+            | (a.body.byte(i + 3u64).to_u32() << 24u32)
+        out.push(v)
+        i += 4u64
+    }
+    out
+}
+
+/// The body as text, for the `status` and `tape` acknowledgements.
+pub fn answer_text(a: Answer) -> str {
+    return a.body.to_str_ascii() ?? ""
+}
+
+fn find_in(hay: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return hay.len() }
+    let last: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        while j < needle.len() && hay[i + j] == needle[j] {
+            j += 1u64
+        }
+        if j == needle.len() { return i }
+        i += 1u64
+    }
+    hay.len()
+}
+
+fn parse(rx: std.bytes.Bytes) -> Answer {
+    let split: u64 = find_in(rx.view_of(), ANSWER_SPLIT)
+    if split >= rx.len() { return Answer { status: 0u16, body: std.bytes.Bytes.new() } }
+    let head: [u8] = rx.view_of()[0u64..split]
+    let sp: u64 = find_in(head, [32u8])
+    let code: u16 = 0u16
+    if sp + 3u64 < head.len() {
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let c: u8 = head[sp + 1u64 + i]
+            if c < 48u8 || c > 57u8 { break }
+            code = code * 10u16 + (c - 48u8).to_u16()
+            i += 1u64
+        }
+    }
+    let start: u64 = split + 4u64
+    let end: u64 = rx.len()
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0u64 })
+    if end > start {
+        body.push_bytes(rx.view_of()[start..end])
+    }
+    Answer { status: code, body: body }
+}
+
+/// Sends one request to `port` and reads the whole answer.
+pub fn exchange(port: u16, method: str, path: str, body: [u8]) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + body.len)
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nhost: ichor\r\ncontent-length: ")
+    req.push_u64(body.len)
+    req.push_str("\r\nconnection: close\r\n\r\n")
+    req.push_bytes(body)
+    let _ = try std.sys.Net.send(fd, req.view_of())
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_ANSWER)
+    while rx.len() < MAX_ANSWER {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, MAX_ANSWER)?
+        if n == 0u64 { break }
+    }
+    parse(rx)
+}
+
+
+/// `peers=<n> ticks0=<n> ticks1=<n>` as three numbers.
+pub fn room_status(port: u16, room: str) -> (u64, u64, u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a: Answer = exchange(port, "GET", "/api/${room}/status", [])?
+    let body: str = answer_text(a)
+    (field(body, "peers="), field(body, "ticks0="), field(body, "ticks1="))
+}
+
+fn field(body: str, name: str) -> u64 {
+    let hit: Option<u64> = try { Option.Some(body.find(name)?) } catch { std.NotFound { .. } => Option.None }
+    let at: u64 = match hit {
+        .Some(v) => v + name.len(),
+        .None => return 0u64,
+    }
+    let v: u64 = 0u64
+    let i: u64 = at
+    while i < body.len() {
+        let c: u8 = body.byte(i)
+        if c < 48u8 || c > 57u8 { return v }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v
+}
+
+/// Uploads `words` as this peer's tape from tick `from`; returns the relay's tape head.
+pub fn push_tape(port: u16, room: str, peer: u8, from: u64, words: [u32]) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words.len() * 4u64 + 4u64)
+    let i: u64 = 0u64
+    while i < words.len() {
+        payload.push_u32_le(words[i])
+        i += 1u64
+    }
+    let path: str = "/api/$room/tape/$peer?from=$from"
+    let a: Answer = exchange(port, "POST", path, payload.view_of())?
+    field(answer_text(a), "ticks=")
+}
+
+/// Fetches the peer's tape from tick `from`.
+pub fn pull_tape(port: u16, room: str, peer: u8, from: u64) -> Vec<u32> needs { std.sys.Net } fails { std.sys.IoError } {
+    let path: str = "/api/$room/tape/$peer?from=$from"
+    words_of(exchange(port, "GET", path, [])?)
+}
+
+/// Publishes this peer's checkpoint (tick plus world hash).
+pub fn push_hash(port: u16, room: str, peer: u8, tick: u64, hash: [u8; 32]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    rec.push_u32_le(tick.to_u32())
+    rec.push_bytes(hash)
+    let a: Answer = exchange(port, "POST", "/api/$room/hash/$peer", rec.view_of())?
+    status_of(a) == 200u16
+}
+
+/// The other peer's checkpoint: `(tick, hash)`, or `.None` when it has published none yet.
+pub fn pull_hash(port: u16, room: str, peer: u8) -> Option<(u64, [u8; 32])> needs { std.sys.Net } fails { std.sys.IoError } {
+    let a: Answer = exchange(port, "GET", "/api/$room/hash/$peer", [])?
+    if a.body.len() < 36u64 { return .None }
+    let tick: u32 = a.body.byte(0u64).to_u32()
+        | (a.body.byte(1u64).to_u32() << 8u32)
+        | (a.body.byte(2u64).to_u32() << 16u32)
+        | (a.body.byte(3u64).to_u32() << 24u32)
+    let zeros: bool = tick == 0u32 && a.body.byte(4u64) == 0u8 && a.body.byte(35u64) == 0u8
+    if zeros { return .None }
+    let h: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        h[i] = a.body.byte(4u64 + i)
+        i += 1u64
+    }
+    .Some((tick.to_u64(), h))
+}
