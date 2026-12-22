@@ -1,0 +1,136 @@
+/// Lockstep session: the deterministic half of two-client play.
+///
+/// Both peers run the same simulation on the same merged tape: a room has two input streams,
+/// peer 0 drives player slot 0 and peer 1 drives slot 1, and a client only executes tick `t`
+/// when it holds *both* streams up to `t`. Nothing here reads a clock or a socket — a host
+/// feeds [[Session.deliver]] from the network and calls [[Session.advance]] as often as it can.
+/// That is what makes the lockstep rule testable without a network at all.
+namespace ichor.net
+
+/// Ticks of input delay: each peer decides the input for tick `now + INPUT_DELAY`, which gives
+/// the peer's tail that long to arrive before the tick executes.
+pub const INPUT_DELAY: u64 = 6u64
+
+/// Upper bound on a room's tape so a fuzzing peer cannot grow it without bound (about 66 s).
+pub const MAX_TICKS: u64 = 4000u64
+
+pub struct Session {
+    local: Vec<u32>
+    remote: Vec<u32>
+    next_tick: u64
+    my_slot: u8
+    stalls: u64
+    executed: u64
+}
+
+pub fn Session.new(my_slot: u8) -> Session {
+    Session {
+        local: Vec.with_capacity<u32>(MAX_TICKS)
+        remote: Vec.with_capacity<u32>(MAX_TICKS)
+        next_tick: 0u64
+        my_slot: my_slot % 2u8
+        stalls: 0u64
+        executed: 0u64
+    }
+}
+
+pub fn Session.my_slot(s: Session) -> u8 {
+    s.my_slot
+}
+
+pub fn Session.next_tick(s: Session) -> u64 {
+    s.next_tick
+}
+
+pub fn Session.executed(s: Session) -> u64 {
+    s.executed
+}
+
+pub fn Session.stalls(s: Session) -> u64 {
+    s.stalls
+}
+
+pub fn Session.local_len(s: Session) -> u64 {
+    s.local.len()
+}
+
+pub fn Session.remote_len(s: Session) -> u64 {
+    s.remote.len()
+}
+
+pub fn Session.local_at(s: Session, t: u64) -> u32 {
+    if t >= s.local.len() { return 0u32 }
+    s.local[t]
+}
+
+pub fn Session.remote_at(s: Session, t: u64) -> u32 {
+    if t >= s.remote.len() { return 0u32 }
+    s.remote[t]
+}
+
+/// Fills my own tape at `tick`, padding any gap with "no input". Appending past the current end
+/// is the normal case: the host decides input `INPUT_DELAY` ticks ahead.
+pub fn Session.fill_local(mut s: Session, tick: u64, bits: u32) {
+    if tick >= MAX_TICKS { return }
+    while s.local.len() < tick {
+        s.local.push(0u32)
+    }
+    if s.local.len() == tick {
+        s.local.push(bits)
+    } else {
+        s.local[tick] = bits
+    }
+}
+
+/// Appends the peer's tape from tick `from`. Idempotent: sending the same window twice, or an
+/// overlapping window, leaves the local copy correct, which is what a retrying host needs.
+pub fn Session.deliver(mut s: Session, from: u64, words: [u32]) {
+    while s.remote.len() < from {
+        s.remote.push(0u32)
+    }
+    let i: u64 = 0u64
+    while i < words.len() {
+        let t: u64 = from + i
+        if t >= MAX_TICKS { return }
+        if t < s.remote.len() {
+            s.remote[t] = words[i]
+        } else {
+            s.remote.push(words[i])
+        }
+        i += 1u64
+    }
+}
+
+/// True when both tapes cover the next tick.
+pub fn Session.ready(s: Session) -> bool {
+    s.local.len() > s.next_tick && s.remote.len() > s.next_tick
+}
+
+/// The merged pair for the next tick, in slot order. Peer 0 always owns slot 0, whatever
+/// machine it is running on, which is what keeps both clients' merge identical.
+pub fn Session.merged(s: Session) -> (u32, u32) {
+    let t: u64 = s.next_tick
+    let mine: u32 = Session.local_at(s, t)
+    let theirs: u32 = Session.remote_at(s, t)
+    if s.my_slot == 0u8 { (mine, theirs) } else { (theirs, mine) }
+}
+
+/// Executes exactly one tick when both tapes allow it. Returns false (and counts a stall) when
+/// the peer's input has not arrived yet.
+pub fn Session.advance(mut s: Session, mut a: ichor.arena.Arena) -> bool {
+    if !Session.ready(s) {
+        s.stalls += 1u64
+        return false
+    }
+    let (p0, p1) = Session.merged(s)
+    ichor.arena.duel_tick(mut a, p0, p1)
+    s.next_tick += 1u64
+    s.executed += 1u64
+    true
+}
+
+/// A peer's own tail, to upload: `local[from..]`.
+pub fn Session.local_from(s: Session, from: u64) -> [u32] {
+    if from >= s.local.len() { return s.local.view_of()[0u64..0u64] }
+    s.local.view_of()[from..]
+}

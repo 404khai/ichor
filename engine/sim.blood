@@ -55,6 +55,15 @@ pub fn start(seed: u64) -> ichor.arena.Arena {
     ichor.arena.start(seed)
 }
 
+pub fn start_duel(seed: u64) -> ichor.arena.Arena {
+    ichor.arena.start_duel(seed)
+}
+
+/// Lockstep driver: one tick from two input words, no host services.
+pub fn duel_step(mut a: ichor.arena.Arena, p0: u32, p1: u32) {
+    ichor.arena.duel_tick(mut a, p0, p1)
+}
+
 /// Runs `ticks` ticks and folds every checkpoint hash into one chain digest.
 pub fn run(seed: u64, tape: ichor.input.Tape, ticks: u64) -> Outcome {
     let (o, _log) = run_checked(seed, tape, ticks)

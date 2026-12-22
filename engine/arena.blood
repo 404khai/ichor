@@ -96,6 +96,8 @@ pub struct Arena {
     pickup_timer: i32
     shots_fired: u32
     hits: u32
+    /// `0` = solo (slot 1 is a bot), `1` = duel (slot 1 takes a second tape).
+    duel: u8
 }
 
 pub fn Arena.new(seed: u64) -> Arena {
@@ -137,6 +139,7 @@ pub fn Arena.new(seed: u64) -> Arena {
         pickup_timer: 120
         shots_fired: 0u32
         hits: 0u32
+        duel: 0u8
     }
 }
 
@@ -428,6 +431,7 @@ pub fn serialise_world(a: Arena, mut b: std.bytes.Bytes) {
     b.push_u32_le(a.hits)
     b.push_u32_le(a.human.slot)
     b.push_u32_le(a.human.gen)
+    b.push_byte(a.duel)
     let s: u64 = 0u64
     while s < a.scores.len() {
         b.push_u32_le(a.scores[s].to_u32())
@@ -448,6 +452,7 @@ pub fn serialise_component(a: Arena, g: u64, mut b: std.bytes.Bytes) {
     if g == 6u64 {
         b.push_u64_le(a.tick)
         b.push_u64_le(a.rng)
+        b.push_byte(a.duel)
         b.push_u32_le(a.seq)
         b.push_u32_le(a.pickup_timer.to_u32())
         b.push_u32_le(a.shots_fired)

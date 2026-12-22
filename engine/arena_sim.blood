@@ -17,6 +17,18 @@ pub const WEAPON_SPREAD: [i32; 4] = [0, 14, 0, 0]
 pub const WEAPON_RANGE: [i32; 3] = [0, 0, 20 * ichor.math.SUB]
 pub const MAX_AMMO: [i32; 3] = [9999, 12, 6]
 
+/// Builds the opening state for a duel: two external tapes drive slots 0 and 1, two bots take
+/// the other corners. The mode is hashed state, so a replay records which match it was.
+pub fn start_duel(seed: u64) -> Arena {
+    let a: Arena = start(seed)
+    a.duel = 1u8
+    a
+}
+
+pub fn is_duel(a: Arena) -> bool {
+    a.duel == 1u8
+}
+
 /// Builds the opening state: four duellists (slot 0 is the human) on the corner spawns.
 pub fn start(seed: u64) -> Arena {
     let a: Arena = Arena.new(seed)
@@ -61,20 +73,31 @@ pub fn start(seed: u64) -> Arena {
     a
 }
 
-/// Advances the world by exactly one tick from `bits` and nothing else.
+/// Advances the world by exactly one tick from one input word: solo play, where slot 1 is a bot.
 pub fn tick(mut a: Arena, bits: u32) {
+    duel_tick(mut a, bits, 0u32)
+}
+
+/// Advances the world by one tick from two input words: slot 0 and slot 1 are both driven
+/// externally (lockstep). In solo mode the second word is ignored, which is why `tick` can be
+/// this function with zeros.
+pub fn duel_tick(mut a: Arena, p0: u32, p1: u32) {
     a.tick += 1u64
 
-    // 1. Player intent (human first: slot 0, the first slot ever allocated).
+    // 1. Player intent (human first: slot 0, the first slot ever allocated; slot 1 in a duel).
     let human_slot: u64 = a.human.slot.to_u64()
     if human_slot < a.kind.len() && a.kind[human_slot] == KIND_PLAYER && a.hp[human_slot] > 0 {
-        apply_intent(mut a, human_slot, bits)
+        apply_intent(mut a, human_slot, p0)
+    }
+    let second_slot: u64 = if a.duel == 1u8 { 1u64 } else { 0xffff_ffffu64 }
+    if second_slot < a.kind.len() && a.kind[second_slot] == KIND_PLAYER && a.hp[second_slot] > 0 {
+        apply_intent(mut a, second_slot, p1)
     }
 
     // 2. Bots: slot order ascending, each with its own deterministic decisions.
     let i: u64 = 0u64
     while i < a.kind.len() {
-        if a.kind[i] == KIND_PLAYER && a.hp[i] > 0 && i != human_slot {
+        if a.kind[i] == KIND_PLAYER && a.hp[i] > 0 && i != human_slot && i != second_slot {
             bot_think(mut a, i)
         }
         i += 1u64

@@ -36,6 +36,6 @@ test "golden: 10k-tick behaviour is frozen" {
     let seed: u64 = 0x1c4a_7b3d_9e2f_0011u64
     let tape = ichor.input.scripted(seed, 10000u64)
     let o = ichor.sim.run(seed, tape, 10000u64)
-    assert ichor.sim.Outcome.final_hex(o) == "e4f2e4679075b15514f04c43bf1021d8fda75cc0e038a9c5bd93892974d8a880"
+    assert ichor.sim.Outcome.final_hex(o) == "3dd7ec8ab1c3e8ab06ef6bf8cfb2f9c99ddedf4bbdd473a8c831e48ab3bf57c0"
     let _ = o
 }

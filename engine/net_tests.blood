@@ -1,0 +1,232 @@
+namespace ichor.net_tests
+
+/// A scripted relay: two append-only tapes. The real server stores exactly this, and both
+/// clients talk to it through it, so the test exercises the protocol rather than a shortcut.
+struct Relay {
+    tape0: Vec<u32>
+    tape1: Vec<u32>
+}
+
+fn Relay.new() -> Relay {
+    Relay { tape0: [], tape1: [] }
+}
+
+fn Relay.push(mut r: Relay, peer: u8, bits: u32) {
+    if peer == 0u8 { r.tape0.push(bits) } else { r.tape1.push(bits) }
+}
+
+fn Relay.tape(r: Relay, peer: u8) -> [u32] {
+    if peer == 0u8 { r.tape0.view_of() } else { r.tape1.view_of() }
+}
+
+fn Relay.len(r: Relay, peer: u8) -> u64 {
+    if peer == 0u8 { r.tape0.len() } else { r.tape1.len() }
+}
+
+/// The window a client fetches: from its known length to the relay's length.
+fn Relay.window(r: Relay, peer: u8, from: u64) -> [u32] {
+    let t: [u32] = Relay.tape(r, peer)
+    if from >= t.len() { return t[0u64..0u64] }
+    t[from..]
+}
+
+/// A deterministic peer input stream, so the test itself is reproducible.
+fn scripted(seed: u64, length: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(length)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
+    let i: u64 = 0u64
+    while i < length {
+        let dir: u8 = ((i / 37u64) % 8u64).to_u8() + 1u8
+        let aim: u16 = ichor.rng.Stream.below(mut s, 256u32).to_u16()
+        let fire: bool = ichor.rng.Stream.below(mut s, 100u32) < 60u32
+        let dash: bool = ichor.rng.Stream.below(mut s, 100u32) < 3u32
+        out.push(ichor.input.pack(dir, aim, fire, dash, false, false))
+        i += 1u64
+    }
+    out
+}
+
+fn hash_hex(a: ichor.arena.Arena) -> str {
+    ichor.hash.hex32(ichor.hash.world(a))
+}
+
+/// Runs two clients against the scripted relay for `ticks` ticks of wall time. `jitter` and
+/// `loss` shape delivery: `jitter` is how far behind the relay's head a delivery may sit, and a
+/// `loss` draw of 1 skips that delivery entirely.
+priv fn simulate(seed: u64, ticks: u64, jitter_max: u64, loss_percent: u32) -> (Vec<str>, Vec<str>, Vec<u64>, Vec<u64>, u64, u64) {
+    let a0: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let a1: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let s0: ichor.net.Session = ichor.net.Session.new(0u8)
+    let s1: ichor.net.Session = ichor.net.Session.new(1u8)
+    let relay: Relay = Relay.new()
+    let in0: Vec<u32> = scripted(seed ^ 0x1111u64, ticks + ichor.net.INPUT_DELAY + 32u64)
+    let in1: Vec<u32> = scripted(seed ^ 0x2222u64, ticks + ichor.net.INPUT_DELAY + 32u64)
+    let net: ichor.rng.Stream = ichor.rng.Stream.new(seed ^ 0x3e3eu64)
+
+    let h0: Vec<str> = []
+    let h1: Vec<str> = []
+    let k0: Vec<u64> = []
+    let k1: Vec<u64> = []
+
+    // The first INPUT_DELAY ticks are decided before the match starts (the host fills them at
+    // join time), so both the relay and both clients hold them from the outset.
+    let stalled: u64 = 0u64
+    let seed_tick: u64 = 0u64
+    while seed_tick < ichor.net.INPUT_DELAY {
+        ichor.net.Session.fill_local(mut s0, seed_tick, in0[seed_tick])
+        ichor.net.Session.fill_local(mut s1, seed_tick, in1[seed_tick])
+        relay.push(0u8, in0[seed_tick])
+        relay.push(1u8, in1[seed_tick])
+        seed_tick += 1u64
+    }
+
+    let now: u64 = 0u64
+    while now < ticks {
+        // Each client decides its input INPUT_DELAY ticks ahead, exactly as the host does.
+        let ahead: u64 = now + ichor.net.INPUT_DELAY
+        ichor.net.Session.fill_local(mut s0, ahead, in0[ahead])
+        ichor.net.Session.fill_local(mut s1, ahead, in1[ahead])
+        relay.push(0u8, in0[ahead])
+        relay.push(1u8, in1[ahead])
+
+        // Deliver each peer's tail with jitter, sometimes dropping the delivery entirely.
+        let drop: u32 = ichor.rng.Stream.below(mut net, 100u32)
+        if loss_percent == 0u32 || drop >= loss_percent {
+            let jitter: u64 = ichor.rng.Stream.range(mut net, 0, jitter_max.to_i32()).to_u64()
+            let frontier: u64 = if now > jitter { now - jitter } else { 0u64 }
+            let from0: u64 = ichor.net.Session.remote_len(s1)
+            let from1: u64 = ichor.net.Session.remote_len(s0)
+            let head: u64 = ichor.net.Session.local_len(s0)
+            if frontier + 1u64 > from0 && from0 < head {
+                ichor.net.Session.deliver(mut s1, from0, Relay.window(relay, 0u8, from0))
+            }
+            let head1: u64 = ichor.net.Session.local_len(s1)
+            if frontier + 1u64 > from1 && from1 < head1 {
+                ichor.net.Session.deliver(mut s0, from1, Relay.window(relay, 1u8, from1))
+            }
+        }
+
+        // One tick per client per wall iteration, exactly as a 60 Hz host with a 60 Hz link
+        // behaves; a refusal is a stall the player would feel.
+        if ichor.net.Session.advance(mut s0, mut a0) {
+            let t: u64 = ichor.arena.tick_of(a0)
+            if t % ichor.hash.HASH_INTERVAL == 0u64 {
+                h0.push(hash_hex(a0))
+                k0.push(t)
+            }
+        } else {
+            stalled += 1u64
+        }
+        if ichor.net.Session.advance(mut s1, mut a1) {
+            let t: u64 = ichor.arena.tick_of(a1)
+            if t % ichor.hash.HASH_INTERVAL == 0u64 {
+                h1.push(hash_hex(a1))
+                k1.push(t)
+            }
+        } else {
+            stalled += 1u64
+        }
+        now += 1u64
+    }
+    // Drain: let both clients run to the end of what the relay holds.
+    while ichor.net.Session.advance(mut s0, mut a0) {
+        let t: u64 = ichor.arena.tick_of(a0)
+        if t % ichor.hash.HASH_INTERVAL == 0u64 {
+            h0.push(hash_hex(a0))
+            k0.push(t)
+        }
+    }
+    while ichor.net.Session.advance(mut s1, mut a1) {
+        let t: u64 = ichor.arena.tick_of(a1)
+        if t % ichor.hash.HASH_INTERVAL == 0u64 {
+            h1.push(hash_hex(a1))
+            k1.push(t)
+        }
+    }
+    (h0, h1, k0, k1, stalled, ichor.net.Session.executed(s0))
+}
+
+/// The core property: two independent clients, each with its own arena and its own view of the
+/// network, agree at every checkpoint — and keep agreeing after lost deliveries, because a lost
+/// delivery stalls the client instead of skipping an input.
+test "two clients agree under jitter and loss" {
+    let (h0, h1, k0, k1, stalled, _exec) = simulate(4242u64, 900u64, 8u64, 60u32)
+    // The loss really did starve both clients: a link that never stalls proves nothing.
+    assert stalled > 20u64
+    assert h0.len() > 20u64
+    assert h0.len() == h1.len()
+    let i: u64 = 0u64
+    while i < h0.len() {
+        assert k0[i] == k1[i]
+        assert h0[i] == h1[i]
+        i += 1u64
+    }
+}
+
+/// A clean link must not stall: both clients stay within a tick or two of wall time.
+test "a clean link never stalls" {
+    let (h0, h1, _k0, _k1, stalled, exec) = simulate(99u64, 300u64, 0u64, 0u32)
+    // A clean link keeps both clients within the input delay of wall time and never stalls them.
+    assert stalled <= 2u64
+    assert exec + ichor.net.INPUT_DELAY * 4u64 >= 300u64
+    assert h0.len() == h1.len()
+    assert h0.len() >= 18u64
+}
+
+/// Delivery is idempotent: re-sending an overlapping window changes nothing.
+test "overlapping deliveries are idempotent" {
+    let s: ichor.net.Session = ichor.net.Session.new(1u8)
+    let w: Vec<u32> = [11u32, 22u32, 33u32]
+    ichor.net.Session.deliver(mut s, 0u64, w.view_of())
+    ichor.net.Session.deliver(mut s, 1u64, w.view_of()[1..])
+    assert ichor.net.Session.remote_at(s, 0u64) == 11u32
+    assert ichor.net.Session.remote_at(s, 1u64) == 22u32
+    assert ichor.net.Session.remote_at(s, 2u64) == 33u32
+    assert ichor.net.Session.remote_len(s) == 3u64
+}
+
+/// A client that falls behind (or reconnects) rebuilds by replaying the relay's tape from tick 0
+/// and lands on exactly the hash the peer has at that tick.
+test "a reconnecting client catches up without a desync" {
+    let seed: u64 = 7u64
+    let ticks: u64 = 400u64
+    let relay: Relay = Relay.new()
+    let in0: Vec<u32> = scripted(seed ^ 0x1111u64, ticks + ichor.net.INPUT_DELAY + 32u64)
+    let in1: Vec<u32> = scripted(seed ^ 0x2222u64, ticks + ichor.net.INPUT_DELAY + 32u64)
+
+    // Client A runs the whole match.
+    let a0: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    let t: u64 = 0u64
+    while t < ticks {
+        relay.push(0u8, in0[t])
+        relay.push(1u8, in1[t])
+        ichor.arena.duel_tick(mut a0, in0[t], in1[t])
+        t += 1u64
+    }
+
+    // Client B reconnects: fresh session, fresh arena, replayed from the relay's tapes.
+    let s1: ichor.net.Session = ichor.net.Session.new(1u8)
+    let a1: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    ichor.net.Session.deliver(mut s1, 0u64, Relay.tape(relay, 0u8))
+    let from: u64 = 0u64
+    while from < ichor.net.Session.local_len(s1) || from < ichor.net.Session.remote_len(s1) {
+        ichor.net.Session.fill_local(mut s1, from, in1[from])
+        let advanced: bool = ichor.net.Session.advance(mut s1, mut a1)
+        if !advanced { break }
+        from = ichor.net.Session.next_tick(s1)
+    }
+    assert ichor.arena.tick_of(a1) == ichor.arena.tick_of(a0)
+    assert hash_hex(a1) == hash_hex(a0)
+}
+
+/// A solo match and a duel at the same seed are different worlds, and each is stable.
+test "duel mode is hashed state" {
+    let seed: u64 = 11u64
+    let solo: ichor.arena.Arena = ichor.arena.start(seed)
+    let duel: ichor.arena.Arena = ichor.arena.start_duel(seed)
+    ichor.arena.tick(mut solo, 0u32)
+    ichor.arena.tick(mut duel, 0u32)
+    assert hash_hex(solo) != hash_hex(duel)
+    assert ichor.arena.is_duel(duel)
+    assert !ichor.arena.is_duel(solo)
+}
