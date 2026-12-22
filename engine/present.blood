@@ -72,6 +72,8 @@ pub struct Present {
     seen_hp: Vec<i32>
     sparks: Vec<Spark>
     fx_rng: u64
+    /// Which slot the camera follows. Presentation only: never read by the simulation.
+    focus: u8
 }
 
 pub fn Present.new() -> Present {
@@ -88,7 +90,14 @@ pub fn Present.new() -> Present {
         seen_hp: []
         sparks: []
         fx_rng: 0x1c40u64
+        focus: 0u8
     }
+}
+
+/// Frames the camera on player `slot` instead of the arena's own human slot, so a second
+/// client watches its own duellist. Presentation state, outside the hashed world.
+pub fn Present.focus_on(mut p: Present, slot: u8) {
+    p.focus = slot
 }
 
 pub fn Present.sync(mut p: Present, a: ichor.arena.Arena) {
@@ -208,7 +217,7 @@ priv fn ey(p: Present, i: u64, alpha: f32) -> i32 {
 /// Frames the camera on the human duellist (or the arena centre when they are down).
 fn update_camera(mut p: Present, a: ichor.arena.Arena, alpha: f32) -> Cam {
     let h: ichor.ecs.Handle = ichor.arena.human_handle(a)
-    let hs: u64 = h.slot.to_u64()
+    let hs: u64 = if p.focus.to_u64() < ichor.arena.slot_count(a) { p.focus.to_u64() } else { h.slot.to_u64() }
     let tx: f32 = p.cam_x
     let ty: f32 = p.cam_y
     if hs < ichor.arena.slot_count(a) && ichor.arena.is_player_alive(a, hs) {

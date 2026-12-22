@@ -1,8 +1,8 @@
 # Ichor
 
 A deterministic simulation engine written in [Blood](https://github.com/anomalyco/blood), and one
-game built on it: **Gridlock**, a four-way arena duel you can play in a browser tab from a single
-Wasm module.
+game built on it: **Gridlock**, an arena shooter you can play alone against bots, or against a
+second person over a relay, in a browser tab, from a single Wasm module.
 
 ```
 same seed + same input tape  =>  bit-identical state, forever, on native and in the browser
@@ -55,6 +55,37 @@ and `engine/determinism_tests.blood` re-runs a 10 000-tick match twice in one pr
 `blood test`. A replay written by the browser module also verifies natively (`ichor verify`), which
 is the same claim from the other direction.
 
+## Two players
+
+Lockstep with two peers, and no rollback. A room is two append-only input tapes and two latest
+checkpoint records; the relay holds those and nothing else. Each peer decides its own input six
+ticks ahead, uploads the tail of its tape, downloads the other's, and the engine executes tick `t`
+only when both tapes cover it. The merge order is fixed (peer 0 drives duellist 0), so both
+machines compute the same pair of inputs for the same tick even though one of them is a browser tab
+and the other can be anywhere.
+
+```sh
+tools/serve.sh 8080            # builds dist/ and the relay, then serves both on one port
+# open  http://<host>:8080/?room=<name>&peer=0
+# peer 1 opens the same URL with peer=1; the first tab shows the invite link
+```
+
+What the tab does with a room:
+
+- **waits** until the other tape shows up, showing the invite link rather than pretending to play;
+- **publishes a checkpoint every 24 ticks** and compares the other peer's record at the same tick;
+- **raises a desync banner naming the tick** and freezes the match if they disagree — the two
+  hashes are printed, so "who is wrong" is a later question, not a guess;
+- **resumes** a room whose tapes already exist (a reload, a reconnect, a third tab): it adopts both
+  tapes, replays to the head, and carries on from the same world;
+- **says so** when the relay lost the room (a restart) instead of stalling silently.
+
+The relay (`server/`, `blood build ichor.relay.main -o ichor-relay`) is deliberately dumb: it never
+simulates and never validates gameplay, so a bug in it can stall a match but cannot desync one. If
+you would rather not run the headless client, `tools/duel-peer.mjs` plays a peer itself (same module,
+same protocol) and takes `--loss`, `--jitter`, `--drop-after`, `--drop-for`, `--bad-hash` to make
+the link and the peer misbehave on purpose.
+
 ## Replays
 
 A replay is a header, the input tape, and a checkpoint log:
@@ -91,11 +122,14 @@ wasm IR).
 
 ```sh
 blood load .                                     # stage the store once
-blood test                                       # 15 tests: determinism, replay, golden frame
+blood test                                       # 25 tests: determinism, replay, golden frame, lockstep
 blood build ichor.main -o ichor                  # native CLI
 tools/build.sh                                   # dist/: ichor.wasm + the HTML/JS shell
-python3 -m http.server 8080 --directory dist     # then open index.html
+tools/serve.sh 8080                              # build + relay: static files and /api rooms
 ```
+
+`tools/serve.sh` needs the same toolchain: it builds the bundle and the relay, then serves both from
+one port, so a tab loads the module and talks to `/api/<room>/…` on its own origin.
 
 Native CLI:
 
@@ -122,13 +156,16 @@ the arena, which is why the minimap-free layout has three lanes.
 
 | Measure | Value |
 |---|---|
-| Wasm module | **225 027 bytes** (220 KiB), zero imports |
+| Wasm module | **244 725 bytes** (239 KiB), zero imports (duel mode and the lockstep session included) |
 | Simulation speed, native | ~300 000–370 000 ticks/s (2.7–3.3 µs/tick) |
 | Simulation speed, Wasm (V8) | ~178 000 ticks/s (5.6 µs/tick) |
 | One rendered frame (480×270 RGBA, software rasteriser) | 4.3–6.6 ms |
 | Frame budget at 60 Hz | 16.7 ms — the sim costs ~0.3 ms per second of gameplay, the rest is pixels |
 | Replay, 1 200 ticks | 20 KB (4 bytes/tick + a checkpoint every 16 ticks) |
 | In-game proof | press **V**: re-simulates the match so far in ~3 ms per 300 ticks and reports the checkpoint verdict |
+| Relay binary | **370 376 bytes** (`server/main.blood`, no dependencies beyond `std`) |
+| Lockstep netcode | 6-tick input delay, a 50 ms relay poll, ~28–35 ms round trip on loopback |
+| Duel run in a tab | 1 300+ ticks across a browser peer and a headless peer, every shared checkpoint equal |
 
 The game is 60 Hz on every target because the simulation is cheap; the frame cost is the software
 rasteriser, and the host renders at display rate from interpolated state.
@@ -146,11 +183,17 @@ rasteriser, and the host renders at display rate from interpolated state.
 | `engine/hash.blood` | world hash, component digests, entity digests, checkpoint log |
 | `engine/sim.blood` | the run driver: `(seed, tape, ticks) -> Outcome` |
 | `engine/replay.blood` | replay file codec, verifier, divergence report |
+| `engine/net.blood` | the lockstep session: two tapes, a stall rule, an ordered merge |
 | `engine/render.blood` | 480×270 RGBA framebuffer and its primitives |
 | `engine/present.blood` | camera, interpolation, the scene |
 | `engine/main.blood` | native CLI (`selftest`, `run`, `verify`, `frame`) |
 | `web/main.blood` | the Wasm export surface (`ic_*`) |
 | `web/shell/` | `index.html`, `replay.html`, `ichor.js` — a host that packs inputs and blits |
+| `web/shell/duel.js` | the room: waiting, polling, checkpoint exchange, desync banner, resume |
+| `server/main.blood` | the relay: static build plus one room per name |
+| `server/link.blood` | the same wire protocol from the client side, for the socket test |
+| `tools/serve.sh` | build the bundle and the relay, serve both on one port |
+| `tools/duel-peer.mjs` | a headless peer for the browser build, with knobs for loss and jitter |
 
 ## What is deliberately absent
 
@@ -168,6 +211,14 @@ by the shape of the code.
 - `a tampered tape diverges, and names the tick and component` — the diagnostic is tested, not
   hoped for.
 - `golden frame at tick 240` — the artwork is pinned the same way the simulation is.
+- `two clients agree under jitter and loss` — two arenas, one scripted relay, 8 ticks of jitter and
+  60% of deliveries dropped: every checkpoint hash equal, and the stalls are asserted (a link that
+  never stalls proves nothing).
+- `a reconnecting client catches up without a desync` — a fresh client replays the relay's tapes
+  onto the peer's exact hash.
+- `two peers agree over the real relay through loss and a reconnect` — not a mock: a real listener
+  on a loopback port, real sockets, 60% of deliveries dropped, peer 1 offline for forty frames,
+  every checkpoint equal, and the relay's stored tapes replaying to the same world.
 - plus replay round trip, checksum rejection, header parsing, "drawing before the first tick".
 
 ## Graft

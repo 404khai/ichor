@@ -74,6 +74,7 @@ test "every route answers with a status line" {
         index: page.clone(),
         replay: page.clone(),
         js: page.clone(),
+        duel: page.clone(),
         wasm: page,
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
@@ -115,6 +116,7 @@ fn stub_assets() -> ichor.relay.Assets {
         index: page.clone(),
         replay: page.clone(),
         js: page.clone(),
+        duel: page.clone(),
         wasm: page,
     }
 }

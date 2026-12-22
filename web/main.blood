@@ -367,3 +367,207 @@ pub fn c_hash(handle: u64, mut out: [u8]) -> u32 {
     std.hot.box_put<Session>(handle, move s)
     n.to_u32()
 }
+
+// ---- two-peer duel ------------------------------------------------------------------------
+//
+// A duel runs the same engine under `ichor.net.Session`: the host fills its own tape a few ticks
+// ahead, hands the module whatever of the peer's tape arrived, and asks it to advance. The module
+// executes a tick only when both streams cover it, so the JavaScript side never decides gameplay;
+// it only moves words. `ic_duel_hud` reports the lockstep state (next tick, stalls, tape lengths)
+// so the shell can show a waiting overlay and raise a desync banner with the tick in it.
+
+struct Duel {
+    arena: ichor.arena.Arena
+    session: ichor.net.Session
+    pres: ichor.present.Present
+    fb: ichor.render.Fb
+    slot: u8
+}
+
+@export("ic_duel_open")
+pub fn c_duel_open(seed_lo: u32, seed_hi: u32, slot: u32) -> u64 {
+    let seed: u64 = seed_of(seed_lo, seed_hi)
+    let mine: u8 = slot.to_u8() % 2u8
+    let pres: ichor.present.Present = ichor.present.Present.new()
+    ichor.present.Present.focus_on(mut pres, mine)
+    let d: Duel = Duel {
+        arena: ichor.arena.start_duel(seed)
+        session: ichor.net.Session.new(mine)
+        pres: pres
+        fb: ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+        slot: mine
+    }
+    std.hot.box_new<Duel>(d)
+}
+
+@export("ic_duel_close")
+pub fn c_duel_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Duel>(handle)
+}
+
+/// Records my decision for `tick`. Returns the length of my own tape.
+@export("ic_duel_fill")
+pub fn c_duel_fill(handle: u64, tick: u32, bits: u32) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    ichor.net.Session.fill_local(mut d.session, tick.to_u64(), bits)
+    let out: u32 = ichor.net.Session.local_len(d.session).to_u32()
+    std.hot.box_put<Duel>(handle, move d)
+    out
+}
+
+/// Adopts the relay's copy of my own tape, so a reloaded tab resumes instead of forking the
+/// world. Returns the length of my tape.
+@export("ic_duel_adopt")
+pub fn c_duel_adopt(handle: u64, words: [u32]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    ichor.net.Session.adopt_local(mut d.session, words)
+    let out: u32 = ichor.net.Session.local_len(d.session).to_u32()
+    std.hot.box_put<Duel>(handle, move d)
+    out
+}
+
+/// Appends the peer's tape from tick `from`. Returns the length of the peer's known tape.
+@export("ic_duel_feed")
+pub fn c_duel_feed(handle: u64, from: u32, words: [u32]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    ichor.net.Session.deliver(mut d.session, from.to_u64(), words)
+    let out: u32 = ichor.net.Session.remote_len(d.session).to_u32()
+    std.hot.box_put<Duel>(handle, move d)
+    out
+}
+
+/// Copies my own tape from tick `from` into `out`; returns the words written.
+@export("ic_duel_tape")
+pub fn c_duel_tape(handle: u64, from: u32, mut out: [u32]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let tail: [u32] = ichor.net.Session.local_from(d.session, from.to_u64())
+    let n: u64 = ichor.math.min_u64(tail.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = tail[i]
+        i += 1u64
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// Executes up to `budget` ticks that both tapes cover. Returns the tick reached.
+@export("ic_duel_advance")
+pub fn c_duel_advance(handle: u64, budget: u32) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let ran: u64 = 0u64
+    while ran < budget.to_u64() {
+        if !ichor.net.Session.advance(mut d.session, mut d.arena) { break }
+        ran += 1u64
+    }
+    if ran > 0u64 { ichor.present.Present.sync(mut d.pres, d.arena) }
+    let out: u32 = ichor.arena.tick_of(d.arena).to_u32()
+    std.hot.box_put<Duel>(handle, move d)
+    out
+}
+
+@export("ic_duel_render")
+pub fn c_duel_render(handle: u64, alpha_q16: u32, mut out: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let alpha: f32 = ichor.render.clampf(alpha_q16.to_f32() / 65536.0, 0.0, 1.0)
+    ichor.present.draw(mut d.fb, mut d.pres, d.arena, alpha)
+    let frame: [u8] = ichor.render.Fb.pixels(d.fb)
+    let n: u64 = ichor.math.min_u64(frame.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = frame[i]
+        i += 1u64
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// `tick next executed stalls local remote my_slot`, then the same seven player words for slot 0
+/// and slot 1, then four scores, shots, hits and entity count.
+@export("ic_duel_hud")
+pub fn c_duel_hud(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let a: ichor.arena.Arena = d.arena
+    let words: Vec<u32> = []
+    words.push(ichor.arena.tick_of(a).to_u32())
+    words.push(ichor.net.Session.next_tick(d.session).to_u32())
+    words.push(ichor.net.Session.executed(d.session).to_u32())
+    words.push(ichor.net.Session.stalls(d.session).to_u32())
+    words.push(ichor.net.Session.local_len(d.session).to_u32())
+    words.push(ichor.net.Session.remote_len(d.session).to_u32())
+    words.push(d.slot.to_u32())
+    let s: u64 = 0u64
+    while s < 2u64 {
+        if s < ichor.arena.slot_count(a) && ichor.arena.kind_of(a, s) == ichor.arena.KIND_PLAYER {
+            let v: ichor.arena.EntityView = ichor.arena.view(a, s)
+            words.push(v.hp.to_u32())
+            words.push(v.ammo.to_u32())
+            words.push(v.weapon.to_u32())
+            words.push(v.shield.to_u32())
+            words.push(v.dash_t.to_u32())
+            words.push(v.respawn.to_u32())
+            words.push(if v.hp > 0 { 1u32 } else { 0u32 })
+        } else {
+            let k: u32 = 0u32
+            while k < 7u32 {
+                words.push(0u32)
+                k += 1u32
+            }
+        }
+        s += 1u64
+    }
+    let p: u64 = 0u64
+    while p < 4u64 {
+        words.push(ichor.arena.score(a, p).to_u32())
+        p += 1u64
+    }
+    words.push(ichor.arena.shots(a))
+    words.push(ichor.arena.hit_count(a))
+    words.push(ichor.arena.entity_count(a).to_u32())
+    let n: u64 = ichor.math.min_u64(words.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = words[i]
+        i += 1u64
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// The canonical state hash of the duel world, as 64 hex characters.
+@export("ic_duel_hash")
+pub fn c_duel_hash(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let hex: str = ichor.hash.hex32(ichor.hash.world(d.arena))
+    let raw: Vec<u8> = std.bytes.of_str(hex)
+    let n: u64 = ichor.math.min_u64(raw.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    n.to_u32()
+}
+
+/// Maps a frame position to the aim bucket of the player this client drives.
+@export("ic_duel_aim_at")
+pub fn c_duel_aim_at(handle: u64, frame_x: u32, frame_y: u32) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Duel>(handle) else { return 0u32 }
+    let cam: ichor.present.Cam = ichor.present.Present.camera(d.pres)
+    let wx: f32 = ichor.present.Cam.world_x(cam, frame_x.to_f32())
+    let wy: f32 = ichor.present.Cam.world_y(cam, frame_y.to_f32())
+    let me: u64 = d.slot.to_u64()
+    let bucket: u32 = 0u32
+    if me < ichor.arena.slot_count(d.arena) && ichor.arena.kind_of(d.arena, me) == ichor.arena.KIND_PLAYER {
+        let v: ichor.arena.EntityView = ichor.arena.view(d.arena, me)
+        let dx: f32 = wx - v.px.to_f32()
+        let dy: f32 = wy - v.py.to_f32()
+        let len: f32 = ichor.render.maxf(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+        let ax: i32 = (dx / len * 65536.0).to_i32()
+        let ay: i32 = (dy / len * 65536.0).to_i32()
+        bucket = ichor.arena.bucket_for_aim(ax, ay).to_u32()
+    }
+    std.hot.box_put<Duel>(handle, move d)
+    bucket
+}

@@ -101,6 +101,18 @@ pub fn Session.deliver(mut s: Session, from: u64, words: [u32]) {
     }
 }
 
+/// Adopts my own tape from a relay that outlived this client (a reload or a reconnect): the
+/// words replace `local` from tick 0, and the session's next tick stays where it is, so a caller
+/// resumes by advancing until the two tapes disagree about the head. Idempotent like `deliver`.
+pub fn Session.adopt_local(mut s: Session, words: [u32]) {
+    s.local.clear()
+    let i: u64 = 0u64
+    while i < words.len() && i < MAX_TICKS {
+        s.local.push(words[i])
+        i += 1u64
+    }
+}
+
 /// True when both tapes cover the next tick.
 pub fn Session.ready(s: Session) -> bool {
     s.local.len() > s.next_tick && s.remote.len() > s.next_tick

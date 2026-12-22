@@ -72,6 +72,30 @@
   a { color: #8fb8ff; text-decoration: none }
   a:hover { text-decoration: underline }
   #error { color: #ff9d9d; white-space: pre-wrap; font-size: 12px }
+  .banner {
+    position: absolute; left: 0; right: 0; top: 0; padding: 8px 12px;
+    font-size: 12px; text-align: center; letter-spacing: 0.04em; z-index: 3;
+  }
+  .banner[data-kind="bad"] { background: #4a0d12ee; color: #ffd7dc; border-bottom: 1px solid #ff5f74 }
+  .banner[data-kind="warn"] { background: #2a2310ee; color: #ffe9b0; border-bottom: 1px solid #b58a2a }
+  .waiting {
+    position: absolute; inset: 0; display: grid; place-items: center;
+    background: #05070fd8; z-index: 2; pointer-events: auto;
+  }
+  .waiting[hidden] { display: none }
+  .waiting .card {
+    min-width: 280px; max-width: 80%; border: 1px solid #2b3d63; border-radius: 10px;
+    background: #070d1af2; padding: 16px 18px; display: grid; gap: 10px; justify-items: start;
+  }
+  .waiting h2 { margin: 0; font-size: 13px; letter-spacing: 0.22em; text-transform: uppercase; color: var(--glow) }
+  .waiting .status { color: var(--dim); font-size: 11px }
+  .waiting code { font-size: 11px; color: #b9cbf0; word-break: break-all }
+  .waiting button {
+    font: inherit; font-size: 11px; color: #cfe0ff; background: #12203a; border: 1px solid #2b3d63;
+    border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  }
+  .waiting button:hover { border-color: #3f5f95 }
+  .waiting.joined { display: none }
 </style>
 <div class="shell">
   <div class="top">
@@ -96,6 +120,15 @@
       </div>
     </div>
     <div class="toast" id="toast"></div>
+    <div class="banner" id="banner" hidden></div>
+    <div class="waiting" id="waiting" hidden>
+      <div class="card">
+        <h2>waiting for peer</h2>
+        <div class="status">opening the relay…</div>
+        <code id="invite">—</code>
+        <button id="copy">copy link</button>
+      </div>
+    </div>
   </div>
   <div class="foot">
     <div>
@@ -103,12 +136,13 @@
       <kbd>Shift</kbd> dash · <kbd>Space</kbd> shield · <kbd>Q</kbd> swap weapon ·
       <kbd>R</kbd> restart · <kbd>P</kbd> save replay · <kbd>V</kbd> verify
     </div>
-    <div><a href="replay.html">replay viewer</a> · <span id="stats">—</span></div>
+    <div><a href="replay.html">replay viewer</a> · <a href="#" id="newduel">new duel room</a> · <span id="stats">—</span></div>
   </div>
   <div id="error" hidden></div>
 </div>
 <script type="module">
-import { loadIchor, packInput, dirFromAxes, WEAPONS, TEAM_NAMES, TEAM_CSS, FB_W, FB_H, TICK_HZ } from './ichor.js'
+import { loadIchor, packInput, dirFromAxes, WEAPONS, TEAM_NAMES, TEAM_CSS, FB_W, FB_H, TICK_HZ, freshRoom } from './ichor.js'
+import { startDuel } from './duel.js'
 
 const canvas = document.getElementById('screen')
 const ctx = canvas.getContext('2d', { alpha: false })
@@ -167,8 +201,57 @@ function axes() {
   return [x, y]
 }
 
+const duelRoom = (new URLSearchParams(location.search).get('room') ?? '').trim()
+
+document.getElementById('newduel').addEventListener('click', (ev) => {
+  ev.preventDefault()
+  location.search = `?room=${freshRoom()}&peer=0`
+})
+
+/// The elements duel mode drives: the same HUD, plus the room banner and the waiting card.
+function duelUi() {
+  const scoreEl = document.getElementById('scores')
+  return {
+    ctx,
+    image,
+    keys,
+    pointer,
+    swapLatch: false,
+    axes,
+    meta: document.getElementById('meta'),
+    banner: document.getElementById('banner'),
+    waiting: document.getElementById('waiting'),
+    invite: document.getElementById('invite'),
+    copy: document.getElementById('copy'),
+    hpFill: document.getElementById('hpfill'),
+    hpBar: document.getElementById('hpbar'),
+    chipDash: document.getElementById('chip-dash'),
+    chipShield: document.getElementById('chip-shield'),
+    weapon: document.getElementById('weapon'),
+    ammo: document.getElementById('ammo'),
+    hash: document.getElementById('hash'),
+    stats: document.getElementById('stats'),
+    scoreCells: [0, 1],
+    labels() {
+      scoreEl.innerHTML = ['YOU', 'PEER'].map(
+        (name, i) => `<span><i style="background:${TEAM_CSS[i === 0 ? 0 : 1]}"></i>${name} <b id="d${i}">0</b></span>`,
+      ).join('')
+      this.scoreCells = [document.getElementById('d0'), document.getElementById('d1')]
+      document.getElementById('chips').innerHTML =
+        '<span class="chip" id="chip-dash">DASH</span>' +
+        '<span class="chip" id="chip-shield">SHIELD</span>'
+      this.chipDash = document.getElementById('chip-dash')
+      this.chipShield = document.getElementById('chip-shield')
+    },
+  }
+}
+
 async function boot() {
   const ichor = await loadIchor('ichor.wasm')
+  if (duelRoom) {
+    await startDuel(ichor, duelUi())
+    return
+  }
   ichor.open(seed)
 
   const scoreEl = document.getElementById('scores')

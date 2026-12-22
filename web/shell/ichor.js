@@ -15,7 +15,12 @@ export const FB_H = 270
 export const TICK_HZ = 60
 
 // Bumped whenever the module changes shape: keeps a stale browser cache out of the way.
-export const BUILD = 'ichor-2'
+export const BUILD = 'ichor-3'
+
+// Lockstep timing: each peer decides its input this many ticks ahead of execution, and the
+// relay is polled this often. A 6-tick delay at 60 Hz is 100 ms of slack, four polls' worth.
+export const INPUT_DELAY = 6
+export const NET_INTERVAL_MS = 50
 
 export async function loadIchor(url = 'ichor.wasm') {
   const response = await fetch(`${url}?v=${BUILD}`, { cache: 'no-store' })
@@ -180,6 +185,109 @@ class Ichor {
     return this.e.ic_engine_version() >>> 0
   }
 
+  // ---- duel ----------------------------------------------------------------------------
+
+  /// Opens a two-peer lockstep match. `slot` is 0 or 1; each peer drives one duellist.
+  openDuel(seed, slot) {
+    const lo = Math.floor(seed % 4294967296) >>> 0
+    const hi = Math.floor(seed / 4294967296) >>> 0
+    // A u64 handle comes back as a BigInt and must stay one: wasm wants it as an i64.
+    this.duelHandle = this.e.ic_duel_open(lo, hi, slot >>> 0)
+    if (!this.duelHandle) throw new Error('ic_duel_open failed')
+    this.duelFbPtr = this._alloc(this.fbLen)
+    this.duelHudPtr = this._alloc(128)
+    if (!this.textPtr) this.textPtr = this._alloc(this.textLen)
+    this.wordPtr = this._alloc(16384)
+    this.words = 4096
+    return this.duelHandle
+  }
+
+  closeDuel() {
+    if (this.duelHandle) {
+      this.e.ic_duel_close(this.duelHandle)
+      this.duelHandle = 0
+    }
+  }
+
+  duelFill(tick, bits) {
+    return this.e.ic_duel_fill(this.duelHandle, tick >>> 0, bits >>> 0) >>> 0
+  }
+
+  /// Hands the module the peer's tape from `from`; returns how much of it is known now.
+  /// Adopts the relay's copy of my own tape (a reload or reconnect), so the world does not fork.
+  duelAdopt(words) {
+    const n = Math.min(words.length, this.words)
+    new Uint32Array(this.memory.buffer, this.wordPtr, n).set(words.subarray(0, n))
+    return this.e.ic_duel_adopt(this.duelHandle, this.wordPtr, n) >>> 0
+  }
+
+  duelFeed(from, words) {
+    const n = Math.min(words.length, this.words)
+    new Uint32Array(this.memory.buffer, this.wordPtr, n).set(words.subarray(0, n))
+    return this.e.ic_duel_feed(this.duelHandle, from >>> 0, this.wordPtr, n) >>> 0
+  }
+
+  /// Copies my own tape from `from`, for upload. The array is a copy, safe to post.
+  duelTapeFrom(from) {
+    const n = this.e.ic_duel_tape(this.duelHandle, from >>> 0, this.wordPtr, this.words) >>> 0
+    return new Uint32Array(new Uint32Array(this.memory.buffer, this.wordPtr, n))
+  }
+
+  duelAdvance(budget = 1) {
+    return this.e.ic_duel_advance(this.duelHandle, budget | 0) >>> 0
+  }
+
+  duelRender(alpha) {
+    const bounded = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 0
+    const q = Math.round(bounded * 65536)
+    let n = 0
+    try {
+      n = this.e.ic_duel_render(this.duelHandle, q | 0, this.duelFbPtr, this.fbLen) >>> 0
+    } catch (err) {
+      const t = this.trapInfo()
+      throw new Error(`${err.message}${t ? ` [blood trap kind=${t.kind} expr=${t.exprId} fn=${t.fn}]` : ''}`)
+    }
+    if (n < this.fbLen) throw new Error(`short frame: ${n} of ${this.fbLen}`)
+    return new Uint8Array(this.memory.buffer, this.duelFbPtr, this.fbLen)
+  }
+
+  duelHud() {
+    const n = this.e.ic_duel_hud(this.duelHandle, this.duelHudPtr, 32) >>> 0
+    const w = new Uint32Array(this.memory.buffer, this.duelHudPtr, n)
+    const player = (base) => ({
+      hp: w[base],
+      ammo: w[base + 1],
+      weapon: w[base + 2],
+      shield: w[base + 3],
+      dash: w[base + 4],
+      respawn: w[base + 5],
+      alive: w[base + 6],
+    })
+    return {
+      tick: w[0],
+      nextTick: w[1],
+      executed: w[2],
+      stalls: w[3],
+      local: w[4],
+      remote: w[5],
+      slot: w[6],
+      players: [player(7), player(14)],
+      scores: [w[21], w[22], w[23], w[24]],
+      shots: w[25],
+      hits: w[26],
+      entities: w[27],
+    }
+  }
+
+  duelHash() {
+    const n = this.e.ic_duel_hash(this.duelHandle, this.textPtr, this.textLen) >>> 0
+    return new TextDecoder().decode(new Uint8Array(this.memory.buffer, this.textPtr, n))
+  }
+
+  duelAimAt(frameX, frameY) {
+    return this.e.ic_duel_aim_at(this.duelHandle, frameX | 0, frameY | 0) >>> 0
+  }
+
   get tickHz() {
     return this.e.ic_tick_hz() >>> 0
   }
@@ -214,3 +322,109 @@ export function dirFromAxes(x, y) {
 export const WEAPONS = ['PULSE', 'SCATTER', 'LANCE']
 export const TEAM_NAMES = ['YOU', 'VIOLET', 'AMBER', 'LIME']
 export const TEAM_CSS = ['#60dcff', '#ff68c4', '#ffc454', '#84ff84']
+
+// ---- the relay wire protocol, from the browser --------------------------------------------
+//
+// The same three calls the native client in server/link.blood makes: upload my tape tail, fetch
+// the peer's tail, exchange checkpoint records. Bodies are raw little-endian u32 words, so no
+// JSON and no encoding cost in the hot path.
+
+// Same origin in a browser tab; a headless peer passes an absolute relay URL instead.
+const relayBase = typeof location === 'object' && location.origin ? location.origin : ''
+
+export class Relay {
+  constructor(base = relayBase) {
+    this.base = base.replace(/\/+$/, '')
+  }
+
+  async get(path) {
+    const response = await fetch(`${this.base}${path}`, { cache: 'no-store' })
+    if (!response.ok) throw new Error(`relay ${path}: ${response.status}`)
+    return response
+  }
+
+  async status(room) {
+    const response = await fetch(`${this.base}/api/${room}/status`, { cache: 'no-store' })
+    if (!response.ok) throw new Error(`status ${response.status}`)
+    const text = await response.text()
+    const num = (name) => Number(/=(\d+)/.exec(text.split(name)[1] ?? '')?.[1] ?? 0)
+    return { peers: num('peers'), ticks0: num('ticks0'), ticks1: num('ticks1') }
+  }
+
+  async pushTape(room, peer, from, words) {
+    const body = new Uint8Array(words.length * 4)
+    const view = new DataView(body.buffer)
+    for (let i = 0; i < words.length; i += 1) view.setUint32(i * 4, words[i] >>> 0, true)
+    const response = await fetch(`${this.base}/api/${room}/tape/${peer}?from=${from}`, {
+      method: 'POST',
+      body,
+      cache: 'no-store',
+      headers: { 'content-type': 'application/octet-stream' },
+    })
+    if (!response.ok) throw new Error(`tape push ${response.status}`)
+    return words.length
+  }
+
+  async pullTape(room, peer, from) {
+    const response = await this.get(`/api/${room}/tape/${peer}?from=${from}`)
+    const buffer = await response.arrayBuffer()
+    return new Uint32Array(buffer)
+  }
+
+  async pushHash(room, peer, tick, hash) {
+    const body = new Uint8Array(36)
+    const view = new DataView(body.buffer)
+    view.setUint32(0, tick >>> 0, true)
+    body.set(hash.subarray(0, 32), 4)
+    const response = await fetch(`${this.base}/api/${room}/hash/${peer}`, {
+      method: 'POST',
+      body,
+      cache: 'no-store',
+      headers: { 'content-type': 'application/octet-stream' },
+    })
+    if (!response.ok) throw new Error(`hash push ${response.status}`)
+  }
+
+  /// The other peer's latest checkpoint: `{ tick, hash }`, or null when it has published none.
+  async pullHash(room, peer) {
+    const response = await this.get(`/api/${room}/hash/${peer}`)
+    const buffer = await response.arrayBuffer()
+    if (buffer.byteLength < 36) return null
+    const view = new DataView(buffer)
+    const tick = view.getUint32(0, true)
+    const hash = new Uint8Array(buffer, 4, 32)
+    if (tick === 0 && hash.every((b) => b === 0)) return null
+    return { tick, hash }
+  }
+}
+
+/// A room's seed, so any two peers that join a room simulate the same world without agreeing on
+/// anything else: FNV-1a over the room name, twice, to fill 64 bits.
+export function roomSeed(room) {
+  let a = 0x811c9dc5
+  let b = 0x01000193
+  for (let i = 0; i < room.length; i += 1) {
+    a = (a ^ room.charCodeAt(i)) >>> 0
+    a = Math.imul(a, 0x01000193) >>> 0
+    b = (b + Math.imul(room.charCodeAt(i) + i, 0x85ebca6b)) >>> 0
+  }
+  const lo = a >>> 0
+  const hi = (b >>> 0) || 1
+  return hi * 4294967296 + lo
+}
+
+/// 32 raw bytes of a 64-character hex hash.
+export function hashBytes(hex) {
+  const out = new Uint8Array(32)
+  for (let i = 0; i < 32; i += 1) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0
+  return out
+}
+
+/// A short, readable room name: four base32-ish characters from the browser's entropy.
+export function freshRoom() {
+  const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789'
+  const raw = crypto.getRandomValues(new Uint8Array(6))
+  let name = ''
+  for (let i = 0; i < 6; i += 1) name += alphabet[raw[i] % alphabet.length]
+  return name
+}

@@ -139,6 +139,7 @@ pub struct Assets {
     index: std.bytes.Bytes
     replay: std.bytes.Bytes
     js: std.bytes.Bytes
+    duel: std.bytes.Bytes
     wasm: std.bytes.Bytes
 }
 
@@ -146,8 +147,9 @@ pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoEr
     let index: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "index.html"))?)
     let replay: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "replay.html"))?)
     let js: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.js"))?)
+    let duel: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "duel.js"))?)
     let wasm: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(std.path.join(dir, "ichor.wasm"))?)
-    Assets { index: index, replay: replay, js: js, wasm: wasm }
+    Assets { index: index, replay: replay, js: js, duel: duel, wasm: wasm }
 }
 
 // ---- parsing ---------------------------------------------------------------------------
@@ -305,6 +307,10 @@ pub fn handle(mut r: Relay, method: str, path: str, query: str, body: [u8], mut 
         reply(mut out, "200 OK", CT_JS, assets.js.view_of())
         return
     }
+    if path == "/duel.js" {
+        reply(mut out, "200 OK", CT_JS, assets.duel.view_of())
+        return
+    }
     if path == "/ichor.wasm" {
         reply(mut out, "200 OK", CT_WASM, assets.wasm.view_of())
         return
@@ -416,6 +422,31 @@ fn recv_patiently(fd: std.os.Fd, mut rx: std.bytes.Bytes, cap: u64) -> Option<u6
     .None
 }
 
+/// Writes `tx` out in whatever slices the socket takes. Accepted sockets are non-blocking, so a
+/// single `send` of a multi-hundred-kilobyte wasm module would stop at the first full buffer;
+/// this waits for room instead. Returns whether the whole answer went out.
+fn send_patiently(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0u64
+    let rounds: u64 = 0u64
+    while at < tx.len() && rounds < MAX_IDLE_ROUNDS {
+        match (try std.sys.Net.send_from(fd, tx, at)) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                at += n
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
+                    std.sys.Clock.sleep(std.time.Duration { ns: IDLE_NS })
+                    rounds += 1u64
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    at >= tx.len()
+}
+
 /// Serves one connection: reads its head and body, answers once, and closes.
 fn serve_one(mut r: Relay, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, std.sys.Clock } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_BODY)
@@ -424,7 +455,7 @@ fn serve_one(mut r: Relay, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, s
         if rx.len() > MAX_HEAD {
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
             reply_text(mut out, "431 Request Header Fields Too Large", CT_TEXT, "head too large")
-            std.sys.Net.send(fd, out.view_of()) catch { std.sys.IoError { .. } => () }
+            let _ = send_patiently(fd, out)
             return
         }
         let n: u64 = match recv_patiently(fd, mut rx, MAX_BODY) {
@@ -454,7 +485,7 @@ fn serve_one(mut r: Relay, fd: std.os.Fd, assets: Assets) needs { std.sys.Net, s
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_BODY * 2u64)
     handle(mut r, method, path, query, body, mut out, assets)
     // The peer may already be gone; a lost answer is the client's cue to retry.
-    std.sys.Net.send(fd, out.view_of()) catch { std.sys.IoError { .. } => () }
+    let _ = send_patiently(fd, out)
 }
 
 /// Serves `listener` until `stop` is raised. Connections are answered on this thread: a room has
