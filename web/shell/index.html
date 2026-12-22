@@ -101,7 +101,7 @@
     <div>
       <kbd>WASD</kbd> move · <kbd>mouse</kbd> aim · <kbd>LMB</kbd>/<kbd>J</kbd> fire ·
       <kbd>Shift</kbd> dash · <kbd>Space</kbd> shield · <kbd>Q</kbd> swap weapon ·
-      <kbd>R</kbd> restart · <kbd>P</kbd> save replay
+      <kbd>R</kbd> restart · <kbd>P</kbd> save replay · <kbd>V</kbd> verify
     </div>
     <div><a href="replay.html">replay viewer</a> · <span id="stats">—</span></div>
   </div>
@@ -223,10 +223,27 @@ async function boot() {
     toast(`replay saved · ${bytes.length} bytes`)
   }
 
+  // The invariant, on demand: re-simulate this session's own tape inside the module and
+  // report whether every checkpoint hash still agrees.
+  function verifyNow() {
+    const started = performance.now()
+    const check = ichor.verifyCurrent()
+    const ms = Math.round(performance.now() - started)
+    const ticks = ichor.hud().tick
+    if (check.code < 0 && check.text.includes('matches')) {
+      toast(`verified ${ticks} ticks in ${ms} ms — every checkpoint hash matched`, 2600)
+    } else if (check.code < 0) {
+      toast(`replay check: ${check.text}`, 3200)
+    } else {
+      toast(`DIVERGENCE at tick ${check.code}: ${check.text}`, 6000)
+    }
+  }
+
   window.addEventListener('keydown', (ev) => {
     const k = ev.key.toLowerCase()
     if (k === 'r') restart()
     if (k === 'p') saveReplay()
+    if (k === 'v') verifyNow()
   })
 
   function frame(now) {

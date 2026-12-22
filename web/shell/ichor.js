@@ -135,6 +135,14 @@ class Ichor {
     }
   }
 
+  /// Re-simulates this session's own replay and returns the verifier's verdict.
+  verifyCurrent() {
+    const bytes = this.replayBytes()
+    if (!bytes) return { code: -2, text: 'nothing recorded yet', ticks: 0 }
+    const result = this.verify(bytes)
+    return { ...result, ticks: (bytes.length / 4) | 0 }
+  }
+
   loadReplay(bytes) {
     const ptr = this._alloc(bytes.length)
     try {
