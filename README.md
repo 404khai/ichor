@@ -41,10 +41,19 @@ it watchable.
    interpolation and cosmetic sparks. They read the sim through `ichor.arena.view` (a `Copy` value)
    and never write back. A rendering bug can make a frame ugly; it cannot move a hash.
 
-Two independent targets are proven equal, not assumed: the native CLI and the browser module agree
-on the state hash of the same tape (`80e3cd1b…1b40` at seed 7, 600 ticks), and
-`engine/determinism_tests.blood` re-runs a 10 000-tick match twice in one process on every
-`blood test`.
+Two independent targets are proven equal, not assumed. `node tools/wasm-parity.mjs` drives the
+Wasm module and the native CLI with the same seeds and tapes and compares state hashes:
+
+```text
+agree  seed 7     1200 ticks  ed89debbdd415746…
+agree  seed 31    1200 ticks  f727db6676c8e29b…
+agree  seed 99    1200 ticks  04d30e0ebaf3bf50…
+agree  seed 4242  1200 ticks  797eb99d2d0047bf…
+```
+
+and `engine/determinism_tests.blood` re-runs a 10 000-tick match twice in one process on every
+`blood test`. A replay written by the browser module also verifies natively (`ichor verify`), which
+is the same claim from the other direction.
 
 ## Replays
 
@@ -95,6 +104,7 @@ Native CLI:
 ./ichor run --seed 7 --ticks 3600 --record match.ichor
 ./ichor verify match.ichor
 ./ichor frame --seed 7 --ticks 600 --out frame.ppm   # headless render, PPM
+node tools/wasm-parity.mjs 1200                      # native vs Wasm state hashes
 ```
 
 ## Play

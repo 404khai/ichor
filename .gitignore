@@ -6,3 +6,6 @@ target/
 dist/
 # Local debris
 *.ppm
+
+# Native CLI binary
+ichor

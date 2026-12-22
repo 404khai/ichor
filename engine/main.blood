@@ -121,16 +121,30 @@ priv fn run_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.
     let out: str = str_arg(args, "--record")
     let tape = ichor.input.scripted(seed, ticks)
     let (o, log) = ichor.sim.run_checked(seed, tape, ticks)
+    let head: str = "seed "
+    std.text.push_u64(mut head, seed)
+    head.push(" ticks ")
+    std.text.push_u64(mut head, ticks)
+    head.push(" final ")
+    head.push(ichor.sim.Outcome.final_hex(o))
+    writeln(head)?
+    let chain: str = "chain "
+    chain.push(ichor.sim.Outcome.chain_hex(o))
+    chain.push("  simulated ")
+    std.text.push_u64(mut chain, ichor.sim.Outcome.tick(o))
+    chain.push(" ticks, ")
+    std.text.push_u64(mut chain, ichor.sim.Outcome.entities(o))
+    chain.push(" live entities")
+    writeln(chain)?
     if out.len() > 0u64 {
         let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
         std.sys.Fs.write(out, bytes)?
-        write("wrote ") ?
-        write(out)?
-        write(" (") ?
-        let sz: str = ""
+        let sz: str = "wrote "
+        sz.push(out)
+        sz.push(" (")
         std.text.push_u64(mut sz, bytes.len())
-        write(sz)?
-        writeln(" bytes)")?
+        sz.push(" bytes)")
+        writeln(sz)?
     }
 }
 
