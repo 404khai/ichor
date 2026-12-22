@@ -86,7 +86,6 @@ pub fn scripted(seed: u64, length: u64) -> Tape {
     let t: Tape = Tape.with_capacity(length)
     let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
     let i: u64 = 0u64
-    let dir: u8 = 0u8
     while i < length {
         let phase: u64 = (i / 45u64) % 8u64
         let d: u8 = phase.to_u8() + 1u8

@@ -115,7 +115,7 @@ priv fn selftest(args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { 
     writeln(sc)?
 }
 
-priv fn run_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.replay.Bad } {
+priv fn run_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let seed: u64 = arg_of(args, "--seed", 7u64)
     let ticks: u64 = arg_of(args, "--ticks", 3600u64)
     let out: str = str_arg(args, "--record")
@@ -141,6 +141,12 @@ priv fn verify_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { s
     }
     let path: str = args[1u64].clone()
     let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let head: str = "replay seed "
+    std.text.push_u64(mut head, ichor.replay.seed_of(bytes.view_of())?)
+    head.push(", ")
+    std.text.push_u64(mut head, ichor.replay.tick_count_of(bytes.view_of())?)
+    head.push(" ticks")
+    writeln(head)?
     let (div, ticks) = ichor.replay.verify(bytes.view_of())?
     writeln(ichor.replay.Divergence.describe(div))?
     let line: str = "ticks "

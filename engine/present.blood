@@ -47,6 +47,17 @@ pub fn Cam.len(c: Cam, sub: i32) -> f32 {
     sub.to_f32() * ichor.render.PX_PER_SUB * c.scale
 }
 
+/// One cosmetic spark. Presentation-only: it is spawned by watching the sim, never by it.
+@derive(Copy)
+pub struct Spark {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    life: f32
+    kind: u8
+}
+
 /// Presentation-side interpolation and camera state, indexed by slot.
 pub struct Present {
     prev_x: Vec<i32>
@@ -57,6 +68,10 @@ pub struct Present {
     cam_x: f32
     cam_y: f32
     cam_ready: bool
+    seen_bullet: Vec<u32>
+    seen_hp: Vec<i32>
+    sparks: Vec<Spark>
+    fx_rng: u64
 }
 
 pub fn Present.new() -> Present {
@@ -69,6 +84,10 @@ pub fn Present.new() -> Present {
         cam_x: ichor.arena.W_SUB.to_f32() * 0.5
         cam_y: ichor.arena.H_SUB.to_f32() * 0.5
         cam_ready: false
+        seen_bullet: []
+        seen_hp: []
+        sparks: []
+        fx_rng: 0x1c40u64
     }
 }
 
@@ -81,6 +100,10 @@ pub fn Present.sync(mut p: Present, a: ichor.arena.Arena) {
         p.cur_y.push(0)
         p.age.push(0u32)
     }
+    while p.seen_bullet.len() < n {
+        p.seen_bullet.push(0u32)
+        p.seen_hp.push(0)
+    }
     let i: u64 = 0u64
     while i < n {
         if ichor.arena.is_live(a, i) {
@@ -90,7 +113,82 @@ pub fn Present.sync(mut p: Present, a: ichor.arena.Arena) {
             p.cur_x[i] = v.px
             p.cur_y[i] = v.py
             p.age[i] += 1u32
+            // A bullet that just vanished became an impact: spark where it died.
+            if p.seen_bullet[i] == 1u32 && v.kind != ichor.arena.KIND_BULLET {
+                layer_sparks(mut p, v.px, v.py, 3u64, 1u8)
+            }
+            // A player that just lost health took a hit: spark on their body.
+            if v.kind == ichor.arena.KIND_PLAYER && v.hp < p.seen_hp[i] {
+                layer_sparks(mut p, v.px, v.py, 5u64, 2u8)
+            }
+            p.seen_bullet[i] = if v.kind == ichor.arena.KIND_BULLET { 1u32 } else { 0u32 }
+            p.seen_hp[i] = v.hp
+        } else if p.seen_bullet[i] == 1u32 {
+            layer_sparks(mut p, p.cur_x[i], p.cur_y[i], 3u64, 1u8)
+            p.seen_bullet[i] = 0u32
+            p.seen_hp[i] = 0
         }
+        i += 1u64
+    }
+    decay_sparks(mut p)
+}
+
+/// Sparks age one sim tick at a time, so their lifetime does not depend on the host's frame rate.
+priv fn decay_sparks(mut p: Present) {
+    let keep: Vec<Spark> = Vec.with_capacity<Spark>(192u64)
+    let i: u64 = 0u64
+    while i < p.sparks.len() {
+        let s: Spark = p.sparks[i]
+        let life: f32 = s.life - 0.075
+        if life > 0.0 {
+            keep.push(Spark { x: s.x, y: s.y, vx: s.vx, vy: s.vy, life: life, kind: s.kind })
+        }
+        i += 1u64
+    }
+    p.sparks = keep
+}
+
+/// Adds `count` cosmetic sparks at a world position. Uses its own stream so spark density can
+/// never perturb a simulation draw.
+priv fn layer_sparks(mut p: Present, x: i32, y: i32, count: u64, kind: u8) {
+    let st: ichor.rng.Stream = ichor.rng.Stream { state: p.fx_rng }
+    let k: u64 = 0u64
+    while k < count {
+        if p.sparks.len() < 192u64 {
+            let ang: i32 = ichor.rng.Stream.range(mut st, 0, 255)
+            let (dx, dy) = ichor.math.dir_q16(ang.to_u16())
+            let speed: i32 = ichor.rng.Stream.range(mut st, 40, 190)
+            p.sparks.push(Spark {
+                x: x.to_f32()
+                y: y.to_f32()
+                vx: dx.to_f32() / 65536.0 * speed.to_f32()
+                vy: dy.to_f32() / 65536.0 * speed.to_f32()
+                life: 1.0
+                kind: kind
+            })
+        }
+        k += 1u64
+    }
+    p.fx_rng = st.state
+}
+
+/// Draws the live cosmetic sparks; they are aged by [[Present.sync]], not by the frame clock.
+fn draw_sparks(mut fb: ichor.render.Fb, p: Present, cam: Cam) {
+    let i: u64 = 0u64
+    while i < p.sparks.len() {
+        let s: Spark = p.sparks[i]
+        let fade: f32 = ichor.render.clampf(s.life, 0.0, 1.0)
+        let tint: ichor.render.Rgb = if s.kind == 2u8 {
+            ichor.render.rgb(255u8, 120u8, 110u8)
+        } else {
+            ichor.render.rgb(255u8, 226u8, 160u8)
+        }
+        let px: f32 = cam.sx(s.x.to_i32())
+        let py: f32 = cam.sy(s.y.to_i32())
+        if fade > 0.5 {
+            fb.glow(px, py, 4.0 * cam.scale, tint, 0.25 * fade)
+        }
+        fb.circle(px, py, 1.3 * cam.scale, tint, 0.85 * fade)
         i += 1u64
     }
 }
@@ -170,6 +268,7 @@ pub fn draw(mut fb: ichor.render.Fb, mut p: Present, a: ichor.arena.Arena, alpha
         }
         i += 1u64
     }
+    draw_sparks(mut fb, p, cam)
     fb.vignette(0.5)
 }
 
@@ -214,12 +313,15 @@ fn draw_walls(mut fb: ichor.render.Fb, cam: Cam) {
         let w: f32 = cam.len(ww)
         let h: f32 = cam.len(wh)
         if x < ichor.render.FB_W.to_f32() && x + w > 0.0 && y < ichor.render.FB_H.to_f32() && y + h > 0.0 {
-            fb.glow(x + w * 0.5, y + h * 0.5, (w + h) * 0.46, WALL_EDGE, 0.13)
+            // Drop shadow, glowed rim, bevelled face: enough depth at 10 px per cell.
+            fb.rect(x + 2.0, y + 3.0, w, h, ichor.render.rgb(0u8, 0u8, 0u8), 0.38)
+            fb.glow(x + w * 0.5, y + h * 0.5, (w + h) * 0.5, WALL_EDGE, 0.15)
             fb.rect(x, y, w, h, WALL, 1.0)
-            fb.rect(x + 1.5, y + 1.5, w - 3.0, h - 3.0, WALL.scale(1.25), 0.5)
-            fb.rect(x, y, w, 2.0, WALL_EDGE, 0.85)
-            fb.rect(x, y, 1.6, h, WALL_EDGE, 0.4)
-            fb.rect(x, y + h - 1.8, w, 1.8, ichor.render.rgb(10u8, 14u8, 28u8), 0.6)
+            fb.rect(x + 2.0, y + 2.0, w - 4.0, h - 4.0, WALL.scale(0.72), 1.0)
+            fb.rect(x + 2.0, y + 2.0, w - 4.0, 1.6, WALL_EDGE, 0.25)
+            fb.rect(x, y, w, 2.2, WALL_EDGE, 0.9)
+            fb.rect(x, y, 1.8, h, WALL_EDGE, 0.45)
+            fb.rect(x, y + h - 2.0, w, 2.0, ichor.render.rgb(8u8, 11u8, 22u8), 0.7)
         }
         k += 1u64
     }

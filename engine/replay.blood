@@ -80,7 +80,7 @@ pub fn Divergence.describe(d: Divergence) -> str {
     std.text.push_u64(mut s, d.tick)
     if d.component < ichor.arena.COMP_COUNT {
         s.push("  component: ")
-        s.push(ichor.arena.comp_name(d.component))
+        s.push(Divergence.component_name(d))
     }
     if d.entity != 0xffff_ffffu32 {
         s.push("  entity slot ")
@@ -258,11 +258,9 @@ priv fn compare_at(a: ichor.arena.Arena, bytes: [u8], off: u64, idx: u64) -> Div
     d.found = true
     d.tick = recorded_tick
     d.actual = live_hash
-    let w: [u8; 32] = [0u8; 32]
     let j: u64 = 0u64
     while j < 32u64 {
         d.expected[j] = bytes[off + 8u64 + j]
-        w[j] = bytes[off + 8u64 + j]
         j += 1u64
     }
     d.entity_a = idx.to_u32()
