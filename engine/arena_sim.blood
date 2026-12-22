@@ -1,0 +1,782 @@
+/// Match setup, weapon table and the deterministic tick for `Gridlock`.
+///
+/// The whole simulation lives in namespace [[ichor.arena]] and has no `needs` row: `tick`
+/// takes the state, one packed input word and the world clock is state itself. Bots decide
+/// from the same world RNG stream, so removing the human or replaying a tape changes nothing
+/// about how a tick is ordered.
+namespace ichor.arena
+
+/// Weapon table, one row per weapon id: cooldown, damage, bullet speed, bullet life,
+/// pellets, spread in buckets, range in sub-units (`0` = hitscan).
+pub const WEAPON_CD: [i32; 3] = [10, 40, 72]
+pub const WEAPON_DMG: [i32; 3] = [11, 7, 34]
+pub const WEAPON_SPEED: [i32; 3] = [960, 840, 0]
+pub const WEAPON_LIFE: [i32; 3] = [64, 30, 0]
+pub const WEAPON_PELLETS: [i32; 3] = [1, 5, 1]
+pub const WEAPON_SPREAD: [i32; 4] = [0, 14, 0, 0]
+pub const WEAPON_RANGE: [i32; 3] = [0, 0, 20 * ichor.math.SUB]
+pub const MAX_AMMO: [i32; 3] = [9999, 12, 6]
+
+/// Builds the opening state: four duellists (slot 0 is the human) on the corner spawns.
+pub fn start(seed: u64) -> Arena {
+    let a: Arena = Arena.new(seed)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed ^ 0x5eed_1234_abcd_0001u64)
+    a.rng = s.state
+    let p: u64 = 0u64
+    while p < 4u64 {
+        let i: u64 = spawn_slot(mut a)
+        let sp: [i32; 2] = SPAWNS[p]
+        a.kind[i] = KIND_PLAYER
+        a.team[i] = p.to_u8()
+        a.px[i] = sp[0] * ichor.math.SUB + ichor.math.SUB / 2
+        a.py[i] = sp[1] * ichor.math.SUB + ichor.math.SUB / 2
+        a.vx[i] = 0
+        a.vy[i] = 0
+        a.aimx[i] = 65536
+        a.aimy[i] = 0
+        a.hp[i] = PLAYER_HP
+        a.shield[i] = 0
+        a.weapon[i] = WEAPON_PULSE
+        a.cooldown[i] = 0
+        a.ammo[i] = 400
+        a.ai_state[i] = 0u8
+        a.ai_timer[i] = 0
+        a.ai_strafe[i] = if p % 2u64 == 0u64 { 1 } else { -1 }
+        a.target[i] = 0u32
+        a.target_gen[i] = 0u32
+        a.dash_cd[i] = 0
+        a.dash_t[i] = 0
+        a.shield_cd[i] = 0
+        a.ttl[i] = 0
+        a.owner[i] = 0u32
+        a.owner_gen[i] = 0u32
+        a.dmg[i] = 0
+        a.respawn[i] = 0
+        a.pickup_kind[i] = 0u8
+        a.prev_swap[i] = 0u8
+        if p == 0u64 { a.human = handle_at(a, i) }
+        p += 1u64
+    }
+    a.pickup_timer = 120
+    a
+}
+
+/// Advances the world by exactly one tick from `bits` and nothing else.
+pub fn tick(mut a: Arena, bits: u32) {
+    a.tick += 1u64
+
+    // 1. Player intent (human first: slot 0, the first slot ever allocated).
+    let human_slot: u64 = a.human.slot.to_u64()
+    if human_slot < a.kind.len() && a.kind[human_slot] == KIND_PLAYER && a.hp[human_slot] > 0 {
+        apply_intent(mut a, human_slot, bits)
+    }
+
+    // 2. Bots: slot order ascending, each with its own deterministic decisions.
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PLAYER && a.hp[i] > 0 && i != human_slot {
+            bot_think(mut a, i)
+        }
+        i += 1u64
+    }
+
+    // 3. Timers and integration.
+    i = 0u64
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PLAYER {
+            step_player(mut a, i)
+        }
+        i += 1u64
+    }
+
+    separate_players(mut a)
+
+    // 4. Projectiles, 5. pickups, 6. respawns.
+    step_bullets(mut a)
+    step_pickups(mut a)
+    step_respawns(mut a)
+}
+
+// ---- intent ----------------------------------------------------------------------------
+
+priv fn dir_vector(dir: u8) -> (i32, i32) {
+    match dir {
+        1u8 => (0, -1),
+        2u8 => (1, -1),
+        3u8 => (1, 0),
+        4u8 => (1, 1),
+        5u8 => (0, 1),
+        6u8 => (-1, 1),
+        7u8 => (-1, 0),
+        8u8 => (-1, -1),
+        _ => (0, 0),
+    }
+}
+
+/// Applies one packed input word to a live player slot.
+priv fn apply_intent(mut a: Arena, i: u64, bits: u32) {
+    let dir: u8 = ichor.input.move_dir(bits)
+    let (dx, dy) = dir_vector(dir)
+    let accel: i32 = if dx != 0 && dy != 0 { ACCEL_DIAG } else { ACCEL }
+    let (ax, ay) = ichor.math.dir_q16(ichor.input.aim_bucket(bits))
+    a.aimx[i] = ax
+    a.aimy[i] = ay
+
+    if a.dash_t[i] == 0 && a.dash_cd[i] == 0 && ichor.input.dash(bits) {
+        a.dash_cd[i] = DASH_COOLDOWN
+        a.dash_t[i] = DASH_TICKS
+        let mx: i32 = dx
+        let my: i32 = dy
+        let (ddx, ddy) = if mx == 0 && my == 0 { (ax, ay) } else { (mx, my) }
+        let len: i32 = ichor.math.max(ichor.math.abs(ddx), ichor.math.abs(ddy))
+        a.vx[i] = DASH_SPEED * ddx / len
+        a.vy[i] = DASH_SPEED * ddy / len
+    } else if a.dash_t[i] == 0 {
+        a.vx[i] += dx * accel
+        a.vy[i] += dy * accel
+    }
+
+    if a.shield_cd[i] == 0 && ichor.input.shield(bits) {
+        a.shield_cd[i] = SHIELD_COOLDOWN
+        a.shield[i] = SHIELD_TICKS
+    }
+
+    let swap_now: u8 = if ichor.input.swap(bits) { 1u8 } else { 0u8 }
+    if swap_now == 1u8 && a.prev_swap[i] == 0u8 {
+        cycle_weapon(mut a, i)
+    }
+    a.prev_swap[i] = swap_now
+
+    if ichor.input.fire(bits) && a.cooldown[i] == 0 {
+        fire_weapon(mut a, i)
+    }
+}
+
+priv fn cycle_weapon(mut a: Arena, i: u64) {
+    let w: u8 = a.weapon[i]
+    let next: u8 = if w + 1u8 >= WEAPON_COUNT { WEAPON_PULSE } else { w + 1u8 }
+    a.weapon[i] = pick_available(a, i, next)
+}
+
+/// First weapon at or after `w` with ammo, else pulse (which never runs dry).
+priv fn pick_available(a: Arena, i: u64, w: u8) -> u8 {
+    let k: u8 = 0u8
+    while k < WEAPON_COUNT {
+        let cand: u8 = (w + k) % WEAPON_COUNT
+        if cand == WEAPON_PULSE || a.ammo[i] > 0 {
+            if cand == WEAPON_PULSE { return cand }
+            if weapon_ammo(a, i, cand) > 0 { return cand }
+        }
+        k += 1u8
+    }
+    WEAPON_PULSE
+}
+
+priv fn weapon_ammo(a: Arena, i: u64, w: u8) -> i32 {
+    if w == a.weapon[i] { return a.ammo[i] }
+    if w == WEAPON_PULSE { return 9999 }
+    0
+}
+
+// ---- firing ----------------------------------------------------------------------------
+
+priv fn fire_weapon(mut a: Arena, i: u64) {
+    let w: u8 = a.weapon[i]
+    if w != WEAPON_PULSE && a.ammo[i] <= 0 {
+        a.weapon[i] = WEAPON_PULSE
+        return
+    }
+    let hub: u64 = w.to_u64()
+    a.cooldown[i] = WEAPON_CD[hub]
+    if w != WEAPON_PULSE { a.ammo[i] -= 1 }
+    a.shots_fired += 1u32
+    let bucket: u16 = bucket_for_aim(a.aimx[i], a.aimy[i])
+    if w == WEAPON_LANCE {
+        fire_lance(mut a, i, bucket)
+        return
+    }
+    let pellets: i32 = WEAPON_PELLETS[hub]
+    let spread: i32 = WEAPON_SPREAD[hub]
+    let p: i32 = 0
+    while p < pellets {
+        let off: i32 = if pellets <= 1 {
+            0
+        } else {
+            (p - pellets / 2) * spread
+        }
+        let jitter: i32 = draw_range(mut a, -1, 1)
+        let b: u16 = ((bucket.to_i32() + off + jitter) % 256).to_u16()
+        spawn_bullet(mut a, i, b, w)
+        p += 1
+    }
+}
+
+/// The world RNG lives in a plain `u64` field; borrow it into a stream and write it back.
+priv fn stream(mut a: Arena) -> ichor.rng.Stream {
+    let s: ichor.rng.Stream = ichor.rng.Stream { state: a.rng }
+    s
+}
+
+priv fn sync_stream(mut a: Arena, s: ichor.rng.Stream) {
+    a.rng = s.state
+}
+
+/// Draws straight from the world stream without holding a borrow across other writes.
+priv fn draw_u32(mut a: Arena, n: u32) -> u32 {
+    let s: ichor.rng.Stream = stream(mut a)
+    let v: u32 = ichor.rng.Stream.below(mut s, n)
+    sync_stream(mut a, s)
+    v
+}
+
+priv fn draw_range(mut a: Arena, lo: i32, hi: i32) -> i32 {
+    let s: ichor.rng.Stream = stream(mut a)
+    let v: i32 = ichor.rng.Stream.range(mut s, lo, hi)
+    sync_stream(mut a, s)
+    v
+}
+
+priv fn draw_bit(mut a: Arena) -> bool {
+    let s: ichor.rng.Stream = stream(mut a)
+    let v: bool = ichor.rng.Stream.bit(mut s)
+    sync_stream(mut a, s)
+    v
+}
+
+/// Nearest of the 256 aim buckets to a Q16 direction.
+pub fn bucket_for_aim(ax: i32, ay: i32) -> u16 {
+    let best: u16 = 0u16
+    let best_dot: i64 = -9_000_000_000i64
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let (cx, cy) = ichor.math.dir_q16(k.to_u16())
+        let d: i64 = ax.to_i64() * cx.to_i64() + ay.to_i64() * cy.to_i64()
+        if d > best_dot {
+            best_dot = d
+            best = k.to_u16()
+        }
+        k += 1u64
+    }
+    best
+}
+
+priv fn spawn_bullet(mut a: Arena, owner: u64, bucket: u16, w: u8) {
+    if ichor.ecs.Slots.len(a.slots) >= MAX_ENTITIES { return }
+    let hub: u64 = w.to_u64()
+    let (ax, ay) = ichor.math.dir_q16(bucket)
+    let i: u64 = spawn_slot(mut a)
+    let offx: i32 = a.px[owner] + ax * (PLAYER_R + 40) / 65536
+    let offy: i32 = a.py[owner] + ay * (PLAYER_R + 40) / 65536
+    a.kind[i] = KIND_BULLET
+    a.team[i] = a.team[owner]
+    a.px[i] = offx
+    a.py[i] = offy
+    a.vx[i] = ax * WEAPON_SPEED[hub] / 65536
+    a.vy[i] = ay * WEAPON_SPEED[hub] / 65536
+    a.aimx[i] = ax
+    a.aimy[i] = ay
+    a.hp[i] = 0
+    a.shield[i] = 0
+    a.weapon[i] = w
+    a.cooldown[i] = 0
+    a.ammo[i] = 0
+    a.ai_state[i] = 0u8
+    a.ai_timer[i] = 0
+    a.ai_strafe[i] = 0
+    a.target[i] = 0u32
+    a.target_gen[i] = 0u32
+    a.dash_cd[i] = 0
+    a.dash_t[i] = 0
+    a.shield_cd[i] = 0
+    a.ttl[i] = WEAPON_LIFE[hub]
+    a.owner[i] = owner.to_u32()
+    a.owner_gen[i] = ichor.ecs.Slots.gen_at(a.slots, owner)
+    a.dmg[i] = WEAPON_DMG[hub]
+    a.respawn[i] = 0
+    a.pickup_kind[i] = 0u8
+    a.prev_swap[i] = 0u8
+}
+
+/// Hitscan: march the ray in 96 sub-unit steps, first body or wall ends it.
+priv fn fire_lance(mut a: Arena, owner: u64, bucket: u16) {
+    let (ax, ay) = ichor.math.dir_q16(bucket)
+    let range: i32 = WEAPON_RANGE[2]
+    let step: i32 = 96
+    let t: i32 = 0
+    while t < range {
+        let x: i32 = a.px[owner] + ax * t / 65536
+        let y: i32 = a.py[owner] + ay * t / 65536
+        if point_in_wall(x, y) { return }
+        let hit: Option<u64> = player_at(a, x, y, PLAYER_R, owner)
+        match hit {
+            .Some(v) => {
+                damage(mut a, v, WEAPON_DMG[2], owner)
+                return
+            },
+            .None => (),
+        }
+        t += step
+    }
+}
+
+/// First live player (other than `skip`) whose circle contains the point.
+pub fn player_at(a: Arena, x: i32, y: i32, r: i32, skip: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PLAYER && a.hp[i] > 0 && i != skip {
+            if ichor.math.dist2(x - a.px[i], y - a.py[i]) <= r.to_i64() * r.to_i64() {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---- bot brain -------------------------------------------------------------------------
+
+priv fn bot_think(mut a: Arena, i: u64) {
+    let strm: ichor.rng.Stream = stream(mut a)
+    a.ai_timer[i] -= 1
+
+    let tgt: i64 = -1i64
+    if a.target[i] != 0xffff_ffffu32 {
+        let cand: u64 = a.target[i].to_u64()
+        if cand < a.kind.len() && a.kind[cand] == KIND_PLAYER && a.hp[cand] > 0 {
+            tgt = cand.to_i64()
+        }
+    }
+    if a.ai_timer[i] <= 0 {
+        tgt = -1i64
+        let j: u64 = 0u64
+        let best: i64 = 0i64
+        while j < a.kind.len() {
+            if a.kind[j] == KIND_PLAYER && a.hp[j] > 0 && j != i {
+                let d: i64 = ichor.math.dist2(a.px[j] - a.px[i], a.py[j] - a.py[i])
+                if tgt < 0 || d < best {
+                    tgt = j.to_i64()
+                    best = d
+                }
+            }
+            j += 1u64
+        }
+        a.ai_timer[i] = ichor.rng.Stream.range(mut strm, 5, 11)
+        a.ai_strafe[i] = if ichor.rng.Stream.bit(mut strm) { 1 } else { -1 }
+    }
+
+    if tgt < 0 {
+        sync_stream(mut a, strm)
+        return
+    }
+    let t: u64 = tgt.to_u64()
+    a.target[i] = t.to_u32()
+    a.target_gen[i] = ichor.ecs.Slots.gen_at(a.slots, t)
+
+    let dx: i32 = a.px[t] - a.px[i]
+    let dy: i32 = a.py[t] - a.py[i]
+    let d: i32 = ichor.math.dist(dx, dy).to_i32()
+
+    // Weapon selection by distance and remaining ammo.
+    if a.weapon[i] != WEAPON_PULSE && a.ammo[i] <= 0 {
+        a.weapon[i] = WEAPON_PULSE
+    }
+    if a.cooldown[i] == 0 {
+        if d < 3 * ichor.math.SUB && weapon_ammo(a, i, WEAPON_SCATTER) > 0 {
+            a.weapon[i] = WEAPON_SCATTER
+        } else if d > 9 * ichor.math.SUB && weapon_ammo(a, i, WEAPON_LANCE) > 0 {
+            a.weapon[i] = WEAPON_LANCE
+        } else if a.weapon[i] == WEAPON_SCATTER && weapon_ammo(a, i, WEAPON_SCATTER) <= 0 {
+            a.weapon[i] = WEAPON_PULSE
+        } else if a.weapon[i] == WEAPON_LANCE && weapon_ammo(a, i, WEAPON_LANCE) <= 0 {
+            a.weapon[i] = WEAPON_PULSE
+        }
+    }
+
+    // Aim with lead: where the target will be after the bullet's travel time.
+    let speed: i32 = WEAPON_SPEED[a.weapon[i].to_u64()]
+    let flight: i32 = if speed > 0 { d / ichor.math.max(speed, 1) } else { 0 }
+    let px: i32 = a.px[t] + a.vx[t] * flight
+    let py: i32 = a.py[t] + a.vy[t] * flight
+    let wobble: i32 = ichor.rng.Stream.range(mut strm, -300, 300)
+    let wob: i32 = wobble * (400 + d / 60) / 1000
+    let adx: i32 = px - a.px[i] + wob
+    let ady: i32 = py - a.py[i] - wob / 3
+    let alen: i32 = ichor.math.max(ichor.math.dist(adx, ady).to_i32(), 1)
+    a.aimx[i] = (adx.to_i64() * 65536i64 / alen.to_i64()).to_i32()
+    a.aimy[i] = (ady.to_i64() * 65536i64 / alen.to_i64()).to_i32()
+
+    // Movement: hold a preferred range band and strafe.
+    let band_hi: i32 = (5 + (i % 3u64).to_i32()) * ichor.math.SUB
+    let band_lo: i32 = 2 * ichor.math.SUB
+    let mx: i32 = 0
+    let my: i32 = 0
+    if d > band_hi {
+        mx = ichor.math.sign(dx)
+        my = ichor.math.sign(dy)
+    } else if d < band_lo {
+        mx = -ichor.math.sign(dx)
+        my = -ichor.math.sign(dy)
+    } else {
+        mx = ichor.math.sign(dy) * a.ai_strafe[i]
+        my = -ichor.math.sign(dx) * a.ai_strafe[i]
+    }
+    let dir: u8 = steer_clear(a, i, dir_of(mx, my))
+    let (vdx, vdy) = dir_vector(dir)
+    let accel: i32 = if vdx != 0 && vdy != 0 { ACCEL_DIAG } else { ACCEL }
+    if a.dash_t[i] == 0 {
+        a.vx[i] += vdx * accel
+        a.vy[i] += vdy * accel
+    }
+
+    // Dash out of trouble, rarely and deterministically.
+    if d < 2 * ichor.math.SUB && a.dash_cd[i] == 0 && a.dash_t[i] == 0 {
+        if ichor.rng.Stream.below(mut strm, 100u32) < 25u32 {
+            a.dash_cd[i] = DASH_COOLDOWN
+            a.dash_t[i] = DASH_TICKS
+            let len: i32 = ichor.math.max(ichor.math.abs(vdx), ichor.math.abs(vdy))
+            let (sx, sy) = if len == 0 { (-ichor.math.sign(dx), -ichor.math.sign(dy)) } else { (vdx, vdy) }
+            let l2: i32 = ichor.math.max(ichor.math.max(ichor.math.abs(sx), ichor.math.abs(sy)), 1)
+            a.vx[i] = DASH_SPEED * sx / l2
+            a.vy[i] = DASH_SPEED * sy / l2
+        }
+    }
+
+    // Fire when the shot is on and the lane is clear.
+    if a.cooldown[i] == 0 {
+        let clear: bool = !segment_hits_wall(a.px[i], a.py[i], a.px[t], a.py[t], 128)
+        let chance: i32 = 96 - (d / ichor.math.SUB) * 7
+        if a.weapon[i] == WEAPON_LANCE { chance = 92 - d / (2 * ichor.math.SUB) * 11 }
+        if clear && chance > 0 && ichor.rng.Stream.below(mut strm, 100u32) < chance.to_u32() {
+            try_fire_for(mut a, i)
+        }
+    }
+
+    sync_stream(mut a, strm)
+}
+
+/// Fire on behalf of a bot (same table as the human path, without touching `prev_swap`).
+priv fn try_fire_for(mut a: Arena, i: u64) {
+    if a.cooldown[i] != 0 { return }
+    fire_weapon(mut a, i)
+}
+
+/// True when a player-sized body at `(x, y)` would be inside a wall or past the arena edge.
+priv fn blocked(x: i32, y: i32) -> bool {
+    if x < PLAYER_R || x > W_SUB - PLAYER_R { return true }
+    if y < PLAYER_R || y > H_SUB - PLAYER_R { return true }
+    circle_hits_wall(x, y, PLAYER_R)
+}
+
+/// Turns a wanted direction into a clear one: probe two cells ahead and rotate in 45-degree
+/// steps until the probe is outside the walls (deterministic order, so replays match).
+priv fn steer_clear(a: Arena, i: u64, want: u8) -> u8 {
+    let probe: i32 = 2 * ichor.math.SUB
+    let step: i32 = 0
+    while step < 4 {
+        let cand: u8 = if step == 0 {
+            want
+        } else {
+            let lo: i32 = (want.to_i32() - step + 8) % 8
+            let a1: u8 = (lo + 1).to_u8()
+            let a1x: i32 = dir_vector(a1).0
+            let a1y: i32 = dir_vector(a1).1
+            if !blocked(a.px[i] + a1x * probe, a.py[i] + a1y * probe) {
+                return a1
+            }
+            let hi: i32 = ((want.to_i32() - 1 + step) % 8) + 1
+            (hi).to_u8()
+        }
+        let cx: i32 = dir_vector(cand).0
+        let cy: i32 = dir_vector(cand).1
+        if !blocked(a.px[i] + cx * probe, a.py[i] + cy * probe) {
+            return cand
+        }
+        step += 1
+    }
+    want
+}
+
+priv fn dir_of(mx: i32, my: i32) -> u8 {
+    let sx: i32 = ichor.math.sign(mx)
+    let sy: i32 = ichor.math.sign(my)
+    match (sx, sy) {
+        (0, -1) => 1u8,
+        (1, -1) => 2u8,
+        (1, 0) => 3u8,
+        (1, 1) => 4u8,
+        (0, 1) => 5u8,
+        (-1, 1) => 6u8,
+        (-1, 0) => 7u8,
+        (-1, -1) => 8u8,
+        _ => ichor.input.MOVE_NONE,
+    }
+}
+
+// ---- integration -----------------------------------------------------------------------
+
+priv fn step_player(mut a: Arena, i: u64) {
+    if a.dash_t[i] > 0 { a.dash_t[i] -= 1 }
+    if a.dash_cd[i] > 0 { a.dash_cd[i] -= 1 }
+    if a.shield_cd[i] > 0 { a.shield_cd[i] -= 1 }
+    if a.shield[i] > 0 { a.shield[i] -= 1 }
+    if a.cooldown[i] > 0 { a.cooldown[i] -= 1 }
+    if a.hp[i] <= 0 { return }
+
+    if a.dash_t[i] == 0 {
+        a.vx[i] -= a.vx[i] / (1 << FRICTION_SHIFT)
+        a.vy[i] -= a.vy[i] / (1 << FRICTION_SHIFT)
+    }
+    let sp2: i64 = ichor.math.dist2(a.vx[i], a.vy[i])
+    let lim: i64 = MAX_SPEED.to_i64() * MAX_SPEED.to_i64()
+    if a.dash_t[i] == 0 && sp2 > lim {
+        let sp: i32 = ichor.math.dist(a.vx[i], a.vy[i]).to_i32()
+        a.vx[i] = a.vx[i] * MAX_SPEED / sp
+        a.vy[i] = a.vy[i] * MAX_SPEED / sp
+    }
+    a.px[i] += a.vx[i]
+    a.py[i] += a.vy[i]
+    resolve_collision(mut a, i)
+}
+
+priv fn resolve_collision(mut a: Arena, i: u64) {
+    let k: u64 = 0u64
+    while k < wall_count() {
+        let (wx, wy, ww, wh) = wall_rect(k)
+        let cx: i32 = ichor.math.clamp(a.px[i], wx, wx + ww)
+        let cy: i32 = ichor.math.clamp(a.py[i], wy, wy + wh)
+        let dx: i32 = a.px[i] - cx
+        let dy: i32 = a.py[i] - cy
+        let r: i32 = PLAYER_R
+        if ichor.math.dist2(dx, dy) < r.to_i64() * r.to_i64() {
+            if dx == 0 && dy == 0 {
+                // Centre inside the rect: push out on the cheapest side.
+                let left: i32 = a.px[i] - wx
+                let right: i32 = wx + ww - a.px[i]
+                let top: i32 = a.py[i] - wy
+                let bottom: i32 = wy + wh - a.py[i]
+                let m: i32 = ichor.math.min(ichor.math.min(left, right), ichor.math.min(top, bottom))
+                if m == left { a.px[i] = wx - r } else if m == right { a.px[i] = wx + ww + r } else if m == top { a.py[i] = wy - r } else { a.py[i] = wy + wh + r }
+            } else {
+                let len: i32 = ichor.math.max(ichor.math.dist(dx, dy).to_i32(), 1)
+                let push: i32 = r - len
+                a.px[i] += dx * push / len
+                a.py[i] += dy * push / len
+            }
+        }
+        k += 1u64
+    }
+    a.px[i] = ichor.math.clamp(a.px[i], PLAYER_R, W_SUB - PLAYER_R)
+    a.py[i] = ichor.math.clamp(a.py[i], PLAYER_R, H_SUB - PLAYER_R)
+}
+
+/// Keeps bodies from occupying the same space: pairwise, ascending slot order, half the
+/// overlap each. Integer only, so the resolution is part of the hashed state.
+priv fn separate_players(mut a: Arena) {
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PLAYER && a.hp[i] > 0 {
+            let j: u64 = i + 1u64
+            while j < a.kind.len() {
+                if a.kind[j] == KIND_PLAYER && a.hp[j] > 0 {
+                    let dx: i32 = a.px[j] - a.px[i]
+                    let dy: i32 = a.py[j] - a.py[i]
+                    let min_d: i32 = PLAYER_R * 2
+                    let d2: i64 = ichor.math.dist2(dx, dy)
+                    if d2 < min_d.to_i64() * min_d.to_i64() {
+                        let d: i32 = ichor.math.max(ichor.math.dist(dx, dy).to_i32(), 1)
+                        let push: i32 = (min_d - d) / 2
+                        let ux: i32 = if d > 0 { dx * push / d } else { push }
+                        let uy: i32 = if d > 0 { dy * push / d } else { 0 }
+                        a.px[i] -= ux
+                        a.py[i] -= uy
+                        a.px[j] += ux
+                        a.py[j] += uy
+                        resolve_collision(mut a, i)
+                        resolve_collision(mut a, j)
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn step_bullets(mut a: Arena) {
+    let i: u64 = 0u64
+    let doomed: Vec<u32> = []
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_BULLET {
+            a.ttl[i] -= 1
+            let dead: bool = a.ttl[i] <= 0
+            if !dead {
+                let sp: i32 = ichor.math.max(ichor.math.abs(a.vx[i]), ichor.math.abs(a.vy[i]))
+                let steps: i32 = ichor.math.max(sp / 160 + 1, 1)
+                let s: i32 = 0
+                while s < steps && !dead {
+                    a.px[i] += a.vx[i] / steps
+                    a.py[i] += a.vy[i] / steps
+                    if point_in_wall(a.px[i], a.py[i]) {
+                        dead = true
+                    } else {
+                        let victim: Option<u64> = player_at(a, a.px[i], a.py[i], PLAYER_R + BULLET_R, a.owner[i].to_u64())
+                        match victim {
+                            .Some(v) => {
+                                damage(mut a, v, a.dmg[i], a.owner[i].to_u64())
+                                dead = true
+                            },
+                            .None => (),
+                        }
+                    }
+                    s += 1
+                }
+            }
+            if dead { doomed.push(i.to_u32()) }
+        }
+        i += 1u64
+    }
+    let d: u64 = 0u64
+    while d < doomed.len() {
+        kill_slot(mut a, doomed[d].to_u64())
+        d += 1u64
+    }
+}
+
+priv fn damage(mut a: Arena, victim: u64, amount: i32, attacker: u64) {
+    if a.hp[victim] <= 0 { return }
+    let dmg: i32 = amount
+    if a.shield[victim] > 0 { dmg = ichor.math.max(dmg / 2, 1) }
+    a.hp[victim] -= dmg
+    a.hits += 1u32
+    if a.hp[victim] <= 0 {
+        a.hp[victim] = 0
+        a.respawn[victim] = RESPAWN_TICKS
+        a.vx[victim] = 0
+        a.vy[victim] = 0
+        a.shield[victim] = 0
+        if attacker < a.scores.len() && attacker != victim {
+            a.scores[attacker] += 1
+        }
+    }
+}
+
+priv fn step_pickups(mut a: Arena) {
+    if a.pickup_timer > 0 { a.pickup_timer -= 1 }
+    let strm: ichor.rng.Stream = stream(mut a)
+    if a.pickup_timer == 0 {
+        a.pickup_timer = 240
+        let k: u64 = ichor.rng.Stream.below(mut strm, 4u32).to_u64()
+        let spot: [i32; 2] = SPAWNS[k]
+        let x: i32 = spot[0] * ichor.math.SUB + ichor.math.SUB / 2
+        let y: i32 = spot[1] * ichor.math.SUB + ichor.math.SUB / 2
+        let occupied: bool = false
+        let i: u64 = 0u64
+        while i < a.kind.len() {
+            if a.kind[i] == KIND_PICKUP && ichor.math.dist2(a.px[i] - x, a.py[i] - y) < 100_000i64 {
+                occupied = true
+            }
+            i += 1u64
+        }
+        if !occupied && ichor.ecs.Slots.len(a.slots) < MAX_ENTITIES {
+            let i2: u64 = spawn_slot(mut a)
+            a.kind[i2] = KIND_PICKUP
+            a.team[i2] = 0u8
+            a.px[i2] = x
+            a.py[i2] = y
+            a.vx[i2] = 0
+            a.vy[i2] = 0
+            a.aimx[i2] = 65536
+            a.aimy[i2] = 0
+            a.hp[i2] = 0
+            a.shield[i2] = 0
+            a.weapon[i2] = WEAPON_PULSE
+            a.cooldown[i2] = 0
+            a.ammo[i2] = 0
+            a.ai_state[i2] = 0u8
+            a.ai_timer[i2] = 0
+            a.ai_strafe[i2] = 0
+            a.target[i2] = 0u32
+            a.target_gen[i2] = 0u32
+            a.dash_cd[i2] = 0
+            a.dash_t[i2] = 0
+            a.shield_cd[i2] = 0
+            a.ttl[i2] = 600
+            a.owner[i2] = 0u32
+            a.owner_gen[i2] = 0u32
+            a.dmg[i2] = 0
+            a.respawn[i2] = 0
+            a.pickup_kind[i2] = ichor.rng.Stream.below(mut strm, 2u32).to_u8()
+            a.prev_swap[i2] = 0u8
+        }
+    }
+    sync_stream(mut a, strm)
+
+    let i: u64 = 0u64
+    let taken: Vec<u32> = []
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PICKUP {
+            a.ttl[i] -= 1
+            let dead: bool = a.ttl[i] <= 0
+            if !dead {
+                let j: u64 = 0u64
+                while j < a.kind.len() {
+                    if a.kind[j] == KIND_PLAYER && a.hp[j] > 0 {
+                        let rr: i32 = PLAYER_R + PICKUP_R
+                        if ichor.math.dist2(a.px[j] - a.px[i], a.py[j] - a.py[i]) <= rr.to_i64() * rr.to_i64() {
+                            apply_pickup(mut a, j, a.pickup_kind[i])
+                            dead = true
+                            break
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            if dead { taken.push(i.to_u32()) }
+        }
+        i += 1u64
+    }
+    let t: u64 = 0u64
+    while t < taken.len() {
+        kill_slot(mut a, taken[t].to_u64())
+        t += 1u64
+    }
+}
+
+priv fn apply_pickup(mut a: Arena, i: u64, kind: u8) {
+    if kind == 0u8 {
+        a.hp[i] = ichor.math.min(a.hp[i] + 40, PLAYER_HP)
+    } else {
+        a.ammo[i] = MAX_AMMO[1]
+        let _ = MAX_AMMO[2]
+    }
+}
+
+priv fn step_respawns(mut a: Arena) {
+    let strm: ichor.rng.Stream = stream(mut a)
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if a.kind[i] == KIND_PLAYER && a.hp[i] <= 0 {
+            if a.respawn[i] > 0 {
+                a.respawn[i] -= 1
+            } else {
+                let k: u64 = ichor.rng.Stream.below(mut strm, 4u32).to_u64()
+                let spot: [i32; 2] = SPAWNS[k]
+                a.px[i] = spot[0] * ichor.math.SUB + ichor.math.SUB / 2
+                a.py[i] = spot[1] * ichor.math.SUB + ichor.math.SUB / 2
+                a.vx[i] = 0
+                a.vy[i] = 0
+                a.hp[i] = PLAYER_HP
+                a.shield[i] = 0
+                a.shield_cd[i] = 0
+                a.dash_cd[i] = 0
+                a.dash_t[i] = 0
+                a.weapon[i] = WEAPON_PULSE
+                a.ammo[i] = 400
+                a.ai_timer[i] = 0
+                a.target[i] = 0xffff_ffffu32
+            }
+        }
+        i += 1u64
+    }
+    sync_stream(mut a, strm)
+}

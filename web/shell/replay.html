@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ichor — replay viewer</title>
+<style>
+  :root { color-scheme: dark; --ink: #dbe6ff; --dim: #7f8db3; --line: #1d2740; --glow: #5fd8ff }
+  * { box-sizing: border-box }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 15%, #101a30 0%, #05070f 70%);
+    color: var(--ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .shell { width: min(96vw, 1080px); display: grid; gap: 12px }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px }
+  .brand { font-size: 15px; letter-spacing: 0.35em; text-transform: uppercase }
+  .brand b { color: var(--glow); font-weight: 600 }
+  .meta { color: var(--dim); font-size: 11px; text-align: right }
+  .stage { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #05070f }
+  canvas { display: block; width: 100%; height: auto; aspect-ratio: 16/9; image-rendering: pixelated }
+  .drop {
+    position: absolute; inset: 0; display: grid; place-items: center; gap: 8px; text-align: center;
+    background: #05070fcc; backdrop-filter: blur(2px); padding: 24px; pointer-events: none;
+  }
+  .drop.hidden { display: none }
+  .drop b { color: var(--glow); font-weight: 600 }
+  .drop small { color: var(--dim); display: block; margin-top: 6px }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+  button {
+    background: #0c1424; color: var(--ink); border: 1px solid #2a3752; border-bottom-width: 2px;
+    border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: #3f5c8d }
+  input[type=range] { flex: 1 1 240px; accent-color: #5fd8ff }
+  .tick { color: var(--dim); font-variant-numeric: tabular-nums; min-width: 150px; text-align: right }
+  .verdict { border: 1px solid #24365a; border-radius: 8px; padding: 10px 12px; font-size: 12px; background: #080f1d; white-space: pre-wrap }
+  .verdict.ok { border-color: #2a6a4f; color: #a9f6cf }
+  .verdict.bad { border-color: #7a2f42; color: #ffb3c0 }
+  .foot { color: var(--dim); font-size: 11px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap }
+  a { color: #8fb8ff; text-decoration: none }
+  kbd { border: 1px solid #2a3752; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: #0c1424; font: inherit; font-size: 11px }
+  #error { color: #ff9d9d; white-space: pre-wrap; font-size: 12px }
+</style>
+<div class="shell">
+  <div class="top">
+    <div class="brand"><b>Ichor</b> · replay viewer</div>
+    <div class="meta" id="meta">drop a .ichor replay</div>
+  </div>
+  <div class="stage">
+    <canvas id="screen" width="480" height="270"></canvas>
+    <div class="drop" id="drop">
+      <div>
+        <b>Drop a replay file</b> or pick one below.
+        <small>Every replay is re-simulated from its seed and input tape; a mismatch names the diverging tick and component.</small>
+      </div>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="pick">open replay…</button>
+    <input id="file" type="file" accept=".ichor,application/octet-stream" hidden>
+    <button id="play">play</button>
+    <input id="scrub" type="range" min="0" max="0" value="0" step="1">
+    <div class="tick" id="tick">—</div>
+  </div>
+  <div class="verdict" id="verdict" hidden></div>
+  <div class="foot">
+    <div><kbd>Space</kbd> play/pause · <kbd>←</kbd>/<kbd>→</kbd> step 10 ticks · <kbd>Home</kbd> restart</div>
+    <div><a href="index.html">back to the game</a></div>
+  </div>
+  <div id="error" hidden></div>
+</div>
+<script type="module">
+import { loadIchor, FB_W, FB_H, TICK_HZ, TEAM_NAMES, TEAM_CSS } from './ichor.js'
+
+const canvas = document.getElementById('screen')
+const ctx = canvas.getContext('2d', { alpha: false })
+const image = ctx.createImageData(FB_W, FB_H)
+const dropEl = document.getElementById('drop')
+const verdictEl = document.getElementById('verdict')
+const scrub = document.getElementById('scrub')
+const tickEl = document.getElementById('tick')
+const playBtn = document.getElementById('play')
+const metaEl = document.getElementById('meta')
+const errorEl = document.getElementById('error')
+
+let ichor = null
+let ticks = 0
+let playing = false
+let pendingSeek = null
+let lastFrame = 0
+let accumulator = 0
+
+function verdict(kind, text) {
+  verdictEl.hidden = false
+  verdictEl.className = `verdict ${kind}`
+  verdictEl.textContent = text
+}
+
+function draw() {
+  const pixels = ichor.render(pendingSeek === null ? 1 : 0)
+  image.data.set(pixels)
+  ctx.putImageData(image, 0, 0)
+}
+
+async function boot() {
+  ichor = await loadIchor('ichor.wasm')
+  ichor.open(1)
+  requestAnimationFrame(frame)
+}
+
+async function openBytes(bytes) {
+  const check = ichor.verify(bytes)
+  const loaded = ichor.loadReplay(bytes)
+  if (loaded < 0) {
+    verdict('bad', `this file is not a replay this engine can read (code ${loaded})`)
+    return
+  }
+  ticks = loaded
+  scrub.max = String(ticks)
+  scrub.value = '0'
+  pendingSeek = 0
+  ichor.seek(0)
+  dropEl.classList.add('hidden')
+  metaEl.textContent = `${(bytes.length / 1024).toFixed(1)} KiB · ${ticks} ticks · ${(ticks / TICK_HZ).toFixed(1)} s`
+  if (check.code < 0) {
+    verdict('ok', `verified: re-simulated ${ticks} ticks, every checkpoint hash matched.\n${check.text}`)
+  } else {
+    verdict('bad', `DIVERGENCE at tick ${check.code}\n${check.text}`)
+    ichor.seek(Math.max(0, check.code - 1))
+    scrub.value = String(Math.max(0, check.code - 1))
+  }
+  playing = true
+  playBtn.textContent = 'pause'
+  updateTickLabel()
+}
+
+function updateTickLabel() {
+  const tick = Number(scrub.value)
+  tickEl.textContent = `tick ${tick} / ${ticks}`
+}
+
+function frame(now) {
+  if (ichor && ticks > 0) {
+    const dt = Math.min(0.25, (now - lastFrame) / 1000 || 0)
+    lastFrame = now
+    if (pendingSeek !== null) {
+      ichor.seek(pendingSeek)
+      pendingSeek = null
+      draw()
+    } else if (playing) {
+      accumulator += dt
+      const step = 1 / TICK_HZ
+      let guard = 0
+      while (accumulator >= step && guard < 6) {
+        const t = ichor.playTick()
+        accumulator -= step
+        guard += 1
+        if (t < 0) { playing = false; playBtn.textContent = 'play'; break }
+        scrub.value = String(t)
+        updateTickLabel()
+      }
+      draw()
+    } else {
+      draw()
+    }
+  }
+  requestAnimationFrame(frame)
+}
+
+document.getElementById('pick').addEventListener('click', () => document.getElementById('file').click())
+document.getElementById('file').addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0]
+  if (!file) return
+  openBytes(new Uint8Array(await file.arrayBuffer()))
+})
+
+window.addEventListener('dragover', (ev) => ev.preventDefault())
+window.addEventListener('drop', async (ev) => {
+  ev.preventDefault()
+  const file = ev.dataTransfer?.files?.[0]
+  if (!file) return
+  openBytes(new Uint8Array(await file.arrayBuffer()))
+})
+
+scrub.addEventListener('input', () => {
+  pendingSeek = Number(scrub.value)
+  updateTickLabel()
+})
+
+playBtn.addEventListener('click', () => {
+  playing = !playing
+  playBtn.textContent = playing ? 'pause' : 'play'
+})
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === ' ') { ev.preventDefault(); playBtn.click() }
+  if (ev.key === 'ArrowRight') { pendingSeek = Math.min(ticks, Number(scrub.value) + 10); scrub.value = String(pendingSeek); updateTickLabel() }
+  if (ev.key === 'ArrowLeft') { pendingSeek = Math.max(0, Number(scrub.value) - 10); scrub.value = String(pendingSeek); updateTickLabel() }
+  if (ev.key === 'Home') { pendingSeek = 0; scrub.value = '0'; updateTickLabel() }
+})
+
+boot().catch((err) => {
+  errorEl.hidden = false
+  errorEl.textContent = `replay viewer failed: ${err.message}`
+  console.error(err)
+})
+</script>
+</html>

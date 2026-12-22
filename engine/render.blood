@@ -1,0 +1,365 @@
+/// Presentation: a 480x270 RGBA8 software framebuffer and the `Gridlock` scene renderer.
+///
+/// This whole namespace is *outside* the determinism contract's sim side. It may read the
+/// clock, interpolate between ticks, and scatter cosmetic sparks from its own seeded stream.
+/// It never writes into [[ichor.arena.Arena]], so nothing that happens here can change a hash.
+/// Frames are still reproducible when the caller passes no wall-clock input, which is what
+/// lets the headless golden-frame test pin the artwork.
+namespace ichor.render
+
+pub const FB_W: i32 = 480
+pub const FB_H: i32 = 270
+/// Arena sub-units to pixels: one 1024-unit cell is exactly 10 pixels.
+pub const PX_PER_SUB: f32 = 0.009765625
+
+@derive(Copy)
+pub struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+pub fn Rgb.scale(c: Rgb, k: f32) -> Rgb {
+    Rgb {
+        r: to_u8_sat(c.r.to_f32() * k)
+        g: to_u8_sat(c.g.to_f32() * k)
+        b: to_u8_sat(c.b.to_f32() * k)
+    }
+}
+
+pub fn Rgb.mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let k: f32 = clampf(t, 0.0, 1.0)
+    Rgb {
+        r: to_u8_sat(a.r.to_f32() + (b.r.to_f32() - a.r.to_f32()) * k)
+        g: to_u8_sat(a.g.to_f32() + (b.g.to_f32() - a.g.to_f32()) * k)
+        b: to_u8_sat(a.b.to_f32() + (b.b.to_f32() - a.b.to_f32()) * k)
+    }
+}
+
+pub fn to_u8_sat(x: f32) -> u8 {
+    if x <= 0.0 { return 0u8 }
+    if x >= 255.0 { return 255u8 }
+    x.to_u8()
+}
+
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub struct Fb {
+    w: i32
+    h: i32
+    buf: Vec<u8>
+}
+
+pub fn Fb.new(w: i32, h: i32) -> Fb {
+    let n: u64 = (w * h * 4).to_u64()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(0u8)
+        i += 1u64
+    }
+    Fb { w: w, h: h, buf: buf }
+}
+
+pub fn Fb.width(f: Fb) -> i32 {
+    f.w
+}
+
+pub fn Fb.height(f: Fb) -> i32 {
+    f.h
+}
+
+pub fn Fb.byte_len(f: Fb) -> u64 {
+    f.buf.len()
+}
+
+pub fn Fb.pixels(f: Fb) -> [u8] {
+    f.buf.view_of()
+}
+
+pub fn Fb.pixels_mut(mut f: Fb) -> [u8] {
+    f.buf.items.slice_mut(0u64, f.buf.len())
+}
+
+/// `[u8; 32]` digest of the finished frame, for golden-frame regression tests.
+pub fn Fb.hash(f: Fb) -> [u8; 32] {
+    std.hash.blake3(f.buf.view_of())
+}
+
+// ---- pixel writes ----------------------------------------------------------------------
+
+priv fn blend_px(mut f: Fb, x: i32, y: i32, c: Rgb, a: f32) {
+    if x < 0 || y < 0 || x >= f.w || y >= f.h { return }
+    let k: f32 = clampf(a, 0.0, 1.0)
+    if k <= 0.0 { return }
+    let i: u64 = ((y * f.w + x) * 4).to_u64()
+    if k >= 0.999 {
+        f.buf[i] = c.r
+        f.buf[i + 1u64] = c.g
+        f.buf[i + 2u64] = c.b
+        f.buf[i + 3u64] = 255u8
+        return
+    }
+    f.buf[i] = to_u8_sat(f.buf[i].to_f32() + (c.r.to_f32() - f.buf[i].to_f32()) * k)
+    f.buf[i + 1u64] = to_u8_sat(f.buf[i + 1u64].to_f32() + (c.g.to_f32() - f.buf[i + 1u64].to_f32()) * k)
+    f.buf[i + 2u64] = to_u8_sat(f.buf[i + 2u64].to_f32() + (c.b.to_f32() - f.buf[i + 2u64].to_f32()) * k)
+    f.buf[i + 3u64] = 255u8
+}
+
+/// Additive write for glows and sparks.
+priv fn add_px(mut f: Fb, x: i32, y: i32, c: Rgb, a: f32) {
+    if x < 0 || y < 0 || x >= f.w || y >= f.h { return }
+    let k: f32 = clampf(a, 0.0, 1.0)
+    if k <= 0.0 { return }
+    let i: u64 = ((y * f.w + x) * 4).to_u64()
+    f.buf[i] = to_u8_sat(f.buf[i].to_f32() + c.r.to_f32() * k)
+    f.buf[i + 1u64] = to_u8_sat(f.buf[i + 1u64].to_f32() + c.g.to_f32() * k)
+    f.buf[i + 2u64] = to_u8_sat(f.buf[i + 2u64].to_f32() + c.b.to_f32() * k)
+    f.buf[i + 3u64] = 255u8
+}
+
+// ---- primitives ------------------------------------------------------------------------
+
+pub fn Fb.clear(mut f: Fb, c: Rgb) {
+    let y: i32 = 0
+    while y < f.h {
+        let x: i32 = 0
+        while x < f.w {
+            blend_px(mut f, x, y, c, 1.0)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Vertical gradient from `top` to `bottom` with a subtle radial darkening toward the rim.
+pub fn Fb.backdrop(mut f: Fb, top: Rgb, bottom: Rgb) {
+    let cx: f32 = f.w.to_f32() * 0.5
+    let cy: f32 = f.h.to_f32() * 0.5
+    let maxd: f32 = cx * cx + cy * cy
+    let y: i32 = 0
+    while y < f.h {
+        let t: f32 = y.to_f32() / f.h.to_f32()
+        let base: Rgb = Rgb.mix(top, bottom, t)
+        let x: i32 = 0
+        while x < f.w {
+            let dx: f32 = x.to_f32() - cx
+            let dy: f32 = y.to_f32() - cy
+            let d: f32 = (dx * dx + dy * dy) / maxd
+            let shade: f32 = 1.0 - d * 0.55
+            let i: u64 = ((y * f.w + x) * 4).to_u64()
+            f.buf[i] = to_u8_sat(base.r.to_f32() * shade)
+            f.buf[i + 1u64] = to_u8_sat(base.g.to_f32() * shade)
+            f.buf[i + 2u64] = to_u8_sat(base.b.to_f32() * shade)
+            f.buf[i + 3u64] = 255u8
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Axis-aligned cell grid in arena space.
+pub fn Fb.grid(mut f: Fb, cell_px: i32, c: Rgb, a: f32) {
+    let x: i32 = 0
+    while x <= f.w {
+        let y: i32 = 0
+        while y < f.h {
+            blend_px(mut f, x, y, c, a)
+            y += 1
+        }
+        x += cell_px
+    }
+    let y2: i32 = 0
+    while y2 <= f.h {
+        let x2: i32 = 0
+        while x2 < f.w {
+            blend_px(mut f, x2, y2, c, a)
+            x2 += 1
+        }
+        y2 += cell_px
+    }
+}
+
+pub fn Fb.rect(mut f: Fb, x0: f32, y0: f32, w: f32, h: f32, c: Rgb, a: f32) {
+    let xs: i32 = x0.to_i32()
+    let ys: i32 = y0.to_i32()
+    let xe: i32 = (x0 + w).to_i32()
+    let ye: i32 = (y0 + h).to_i32()
+    let y: i32 = ys
+    while y < ye {
+        let x: i32 = xs
+        while x < xe {
+            blend_px(mut f, x, y, c, a)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Soft-edged filled circle: a one-pixel analytic antialias ring.
+pub fn Fb.circle(mut f: Fb, cx: f32, cy: f32, r: f32, c: Rgb, a: f32) {
+    if r <= 0.0 { return }
+    let xs: i32 = (cx - r - 1.0).to_i32()
+    let xe: i32 = (cx + r + 1.0).to_i32()
+    let ys: i32 = (cy - r - 1.0).to_i32()
+    let ye: i32 = (cy + r + 1.0).to_i32()
+    let y: i32 = ys
+    while y <= ye {
+        let x: i32 = xs
+        while x <= xe {
+            let dx: f32 = x.to_f32() + 0.5 - cx
+            let dy: f32 = y.to_f32() + 0.5 - cy
+            let d: f32 = std.f32.sqrt(dx * dx + dy * dy)
+            let edge: f32 = r + 0.5 - d
+            if edge > 0.0 {
+                blend_px(mut f, x, y, c, a * clampf(edge, 0.0, 1.0))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn Fb.glow(mut f: Fb, cx: f32, cy: f32, r: f32, c: Rgb, a: f32) {
+    if r <= 0.0 { return }
+    let xs: i32 = (cx - r).to_i32()
+    let xe: i32 = (cx + r).to_i32()
+    let ys: i32 = (cy - r).to_i32()
+    let ye: i32 = (cy + r).to_i32()
+    let y: i32 = ys
+    while y <= ye {
+        let x: i32 = xs
+        while x <= xe {
+            let dx: f32 = x.to_f32() + 0.5 - cx
+            let dy: f32 = y.to_f32() + 0.5 - cy
+            let d: f32 = std.f32.sqrt(dx * dx + dy * dy) / r
+            if d < 1.0 {
+                let fall: f32 = (1.0 - d) * (1.0 - d)
+                add_px(mut f, x, y, c, a * fall)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Thick line segment (capsule) with soft edges.
+pub fn Fb.line(mut f: Fb, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgb, a: f32) {
+    let r: f32 = width * 0.5
+    let xs: i32 = (minf(x0, x1) - r - 1.0).to_i32()
+    let xe: i32 = (maxf(x0, x1) + r + 1.0).to_i32()
+    let ys: i32 = (minf(y0, y1) - r - 1.0).to_i32()
+    let ye: i32 = (maxf(y0, y1) + r + 1.0).to_i32()
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let len2: f32 = dx * dx + dy * dy
+    let y: i32 = ys
+    while y <= ye {
+        let x: i32 = xs
+        while x <= xe {
+            let px: f32 = x.to_f32() + 0.5 - x0
+            let py: f32 = y.to_f32() + 0.5 - y0
+            let t: f32 = if len2 > 0.0 { clampf((px * dx + py * dy) / len2, 0.0, 1.0) } else { 0.0 }
+            let qx: f32 = px - dx * t
+            let qy: f32 = py - dy * t
+            let d: f32 = std.f32.sqrt(qx * qx + qy * qy)
+            let edge: f32 = r + 0.5 - d
+            if edge > 0.0 {
+                blend_px(mut f, x, y, c, a * clampf(edge, 0.0, 1.0))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Arc segment at `radius`, used for health rings.
+pub fn Fb.arc(mut f: Fb, cx: f32, cy: f32, radius: f32, width: f32, from: f32, to: f32, c: Rgb, a: f32) {
+    let steps: i32 = 48
+    let i: i32 = 0
+    while i <= steps {
+        let t: f32 = from + (to - from) * (i.to_f32() / steps.to_f32())
+        let (sn, cs) = std.f32.sin_cos(t)
+        let x: f32 = cx + cs * radius
+        let y: f32 = cy + sn * radius
+        Fb.circle(mut f, x, y, width * 0.5, c, a)
+        i += 1
+    }
+}
+
+/// Squashed circle, used for contact shadows.
+pub fn Fb.ellipse(mut f: Fb, cx: f32, cy: f32, rx: f32, ry: f32, c: Rgb, a: f32) {
+    if rx <= 0.0 || ry <= 0.0 { return }
+    let xs: i32 = (cx - rx - 1.0).to_i32()
+    let xe: i32 = (cx + rx + 1.0).to_i32()
+    let ys: i32 = (cy - ry - 1.0).to_i32()
+    let ye: i32 = (cy + ry + 1.0).to_i32()
+    let y: i32 = ys
+    while y <= ye {
+        let dy: f32 = (y.to_f32() + 0.5 - cy) / ry
+        let x: i32 = xs
+        while x <= xe {
+            let dx: f32 = (x.to_f32() + 0.5 - cx) / rx
+            let d: f32 = std.f32.sqrt(dx * dx + dy * dy)
+            let edge: f32 = (1.0 - d) * minf(rx, ry) + 0.5
+            if edge > 0.0 {
+                blend_px(mut f, x, y, c, a * clampf(edge, 0.0, 1.0))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Radial darkening toward the frame edges, the last pass of a frame.
+pub fn Fb.vignette(mut f: Fb, strength: f32) {
+    let cx: f32 = f.w.to_f32() * 0.5
+    let cy: f32 = f.h.to_f32() * 0.5
+    let maxd: f32 = cx * cx + cy * cy
+    let y: i32 = 0
+    while y < f.h {
+        let x: i32 = 0
+        while x < f.w {
+            let dx: f32 = x.to_f32() - cx
+            let dy: f32 = y.to_f32() - cy
+            let d: f32 = (dx * dx + dy * dy) / maxd
+            let k: f32 = 1.0 - strength * d * d
+            let i: u64 = ((y * f.w + x) * 4).to_u64()
+            f.buf[i] = to_u8_sat(f.buf[i].to_f32() * k)
+            f.buf[i + 1u64] = to_u8_sat(f.buf[i + 1u64].to_f32() * k)
+            f.buf[i + 2u64] = to_u8_sat(f.buf[i + 2u64].to_f32() * k)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn minf(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn to_px(x_sub: i32) -> f32 {
+    x_sub.to_f32() * PX_PER_SUB
+}
+
+pub fn ox(x_sub: i32) -> f32 {
+    to_px(x_sub)
+}
+
+pub fn oy(y_sub: i32) -> f32 {
+    to_px(y_sub)
+}

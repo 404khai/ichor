@@ -1,0 +1,102 @@
+/// One tick of player intent, packed into 32 bits so a tape is 4 bytes per tick.
+///
+/// Layout: bits `0..4` move direction (`0` = none, `1..8` = N, NE, E, SE, S, SW, W, NW),
+/// bits `4..20` aim bucket (`0..256`, 1.40625 degrees each), then `fire`, `dash`,
+/// `shield` and `swap` flags. The human host builds the same word the bots' tape holds,
+/// so a recorded match is exactly `Vec<u32>` of length `tick_count`.
+namespace ichor.input
+
+pub const MOVE_NONE: u8 = 0u8
+
+pub const FLAG_FIRE: u32 = 1u32 << 20
+pub const FLAG_DASH: u32 = 1u32 << 21
+pub const FLAG_SHIELD: u32 = 1u32 << 22
+pub const FLAG_SWAP: u32 = 1u32 << 23
+
+pub fn pack(dir: u8, aim_bucket: u16, fire: bool, dash: bool, shield: bool, swap: bool) -> u32 {
+    let bits: u32 = (dir.to_u32() & 0x0fu32) | ((aim_bucket.to_u32() & 0xffffu32) << 4)
+    if fire { bits |= FLAG_FIRE }
+    if dash { bits |= FLAG_DASH }
+    if shield { bits |= FLAG_SHIELD }
+    if swap { bits |= FLAG_SWAP }
+    bits
+}
+
+pub fn move_dir(bits: u32) -> u8 {
+    (bits & 0x0fu32).to_u8()
+}
+
+pub fn aim_bucket(bits: u32) -> u16 {
+    ((bits >> 4) & 0xffffu32).to_u16()
+}
+
+pub fn fire(bits: u32) -> bool {
+    (bits & FLAG_FIRE) != 0u32
+}
+
+pub fn dash(bits: u32) -> bool {
+    (bits & FLAG_DASH) != 0u32
+}
+
+pub fn shield(bits: u32) -> bool {
+    (bits & FLAG_SHIELD) != 0u32
+}
+
+pub fn swap(bits: u32) -> bool {
+    (bits & FLAG_SWAP) != 0u32
+}
+
+pub fn none() -> u32 {
+    0u32
+}
+
+/// A recorded (or scripted) run of inputs, one word per tick.
+pub struct Tape {
+    words: Vec<u32>
+}
+
+pub fn Tape.new() -> Tape {
+    Tape { words: [] }
+}
+
+pub fn Tape.with_capacity(n: u64) -> Tape {
+    Tape { words: Vec.with_capacity<u32>(n) }
+}
+
+pub fn Tape.push(mut t: Tape, bits: u32) {
+    t.words.push(bits)
+}
+
+pub fn Tape.len(t: Tape) -> u64 {
+    t.words.len()
+}
+
+pub fn Tape.at(t: Tape, tick: u64) -> u32 {
+    if tick >= t.words.len() { return 0u32 }
+    t.words[tick]
+}
+
+pub fn Tape.words(t: Tape) -> [u32] {
+    t.words.view_of()
+}
+
+/// A deterministic scripted tape for tests and bots-only matches: a repeating motif
+/// derived from a seed, so the same `(seed, length)` always yields the same inputs.
+pub fn scripted(seed: u64, length: u64) -> Tape {
+    let t: Tape = Tape.with_capacity(length)
+    let s: ichor.rng.Stream = ichor.rng.Stream.new(seed)
+    let i: u64 = 0u64
+    let dir: u8 = 0u8
+    while i < length {
+        let phase: u64 = (i / 45u64) % 8u64
+        let d: u8 = phase.to_u8() + 1u8
+        let aim: u16 = ichor.rng.Stream.below(mut s, 256u32).to_u16()
+        let fire: bool = ichor.rng.Stream.below(mut s, 100u32) < 70u32
+        let dash: bool = ichor.rng.Stream.below(mut s, 100u32) < 3u32
+        let shield: bool = ichor.rng.Stream.below(mut s, 100u32) < 2u32
+        let swap: bool = ichor.rng.Stream.below(mut s, 100u32) < 1u32
+        t.push(pack(d, aim, fire, dash, shield, swap))
+        i += 1u64
+    }
+    t
+}

@@ -1,0 +1,25 @@
+namespace ichor.t3
+
+test "idle player firing at bucket 14" {
+    let seed: u64 = 7u64
+    let tape = ichor.input.Tape.with_capacity(20000u64)
+    let i: u64 = 0u64
+    while i < 20000u64 {
+        tape.push(ichor.input.pack(0u8, 14u16, true, false, false, false))
+        i += 1u64
+    }
+    let o = ichor.sim.run(seed, tape, 20000u64)
+    assert ichor.sim.Outcome.tick(o) == 20000u64
+}
+
+test "idle player, no firing" {
+    let seed: u64 = 7u64
+    let tape = ichor.input.Tape.with_capacity(20000u64)
+    let i: u64 = 0u64
+    while i < 20000u64 {
+        tape.push(ichor.input.pack(0u8, 0u16, false, false, false, false))
+        i += 1u64
+    }
+    let o = ichor.sim.run(seed, tape, 20000u64)
+    assert ichor.sim.Outcome.tick(o) == 20000u64
+}

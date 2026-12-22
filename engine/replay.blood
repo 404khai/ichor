@@ -1,0 +1,358 @@
+/// Replay file format, writer and verifier.
+///
+/// Layout (all integers little-endian):
+///
+/// ```text
+/// magic "ICHOR-RP"            8 bytes
+/// engine_version  u32
+/// tick_hz         u32
+/// seed            u64
+/// tick_count      u64
+/// interval        u32   (checkpoint every N ticks)
+/// word_count      u32   (tape words, == tick_count)
+/// checkpoint_count u32
+/// tape_bytes      u64
+/// witness_bytes   u32
+/// tape            word_count * u32
+/// checkpoints     checkpoint_count * (u64 tick, 32B world, 8 x u64 component digests,
+///                                      u32 entity count, count * (u32 handle, u32 digest))
+/// trailer         32B BLAKE3 of everything above
+/// ```
+///
+/// Verification re-simulates from `(seed, tape)` and compares every checkpoint. A mismatch
+/// reports the first diverging tick plus the component group and entity handle that differ,
+/// because the checkpoint carries per-component and per-entity digests and not just one hash.
+namespace ichor.replay
+
+pub const MAGIC: [u8; 8] = [73u8, 67u8, 72u8, 79u8, 82u8, 45u8, 82u8, 80u8]
+pub const HEADER_BYTES: u64 = 8u64 + 4u64 + 4u64 + 8u64 + 8u64 + 4u64 + 4u64 + 4u64 + 8u64 + 4u64
+
+pub struct Bad {
+    what: str
+}
+
+pub fn Bad.message(e: Bad) -> str {
+    e.what.clone()
+}
+
+pub struct Divergence {
+    found: bool
+    tick: u64
+    expected: [u8; 32]
+    actual: [u8; 32]
+    component: u64
+    entity: u32
+    entity_a: u32
+    entity_b: u32
+    detail: str
+}
+
+pub fn Divergence.none() -> Divergence {
+    Divergence {
+        found: false
+        tick: 0u64
+        expected: [0u8; 32]
+        actual: [0u8; 32]
+        component: 0u64
+        entity: 0xffff_ffffu32
+        entity_a: 0u32
+        entity_b: 0u32
+        detail: ""
+    }
+}
+
+pub fn Divergence.found(d: Divergence) -> bool {
+    d.found
+}
+
+pub fn Divergence.tick_of(d: Divergence) -> u64 {
+    d.tick
+}
+
+pub fn Divergence.component_name(d: Divergence) -> str {
+    if d.component >= ichor.arena.COMP_COUNT { return "none" }
+    ichor.arena.comp_name(d.component)
+}
+
+pub fn Divergence.describe(d: Divergence) -> str {
+    if !d.found { return "replay matches: every checkpoint hash agreed" }
+    let s: str = "diverged at tick "
+    std.text.push_u64(mut s, d.tick)
+    if d.component < ichor.arena.COMP_COUNT {
+        s.push("  component: ")
+        s.push(ichor.arena.comp_name(d.component))
+    }
+    if d.entity != 0xffff_ffffu32 {
+        s.push("  entity slot ")
+        std.text.push_u64(mut s, (d.entity & 0xffffu32).to_u64())
+        s.push(" gen ")
+        std.text.push_u64(mut s, (d.entity >> 16u32).to_u64())
+        s.push(" (recorded digest ")
+        std.text.push_u64(mut s, d.entity_a.to_u64())
+        s.push(", recomputed ")
+        std.text.push_u64(mut s, d.entity_b.to_u64())
+        s.push(")")
+    }
+    s.push("  expected ")
+    s.push(ichor.hash.hex32(d.expected))
+    s.push("  got ")
+    s.push(ichor.hash.hex32(d.actual))
+    s
+}
+
+// ---- encoding --------------------------------------------------------------------------
+
+pub fn encode(seed: u64, tape: ichor.input.Tape, log: ichor.hash.Log) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_BYTES + ichor.input.Tape.len(tape) * 4u64 + 512u64)
+    b.push_bytes(MAGIC)
+    b.push_u32_le(ichor.sim.ENGINE_VERSION)
+    b.push_u32_le(ichor.sim.TICK_HZ)
+    b.push_u64_le(seed)
+    b.push_u64_le(ichor.input.Tape.len(tape))
+    b.push_u32_le(ichor.hash.HASH_INTERVAL.to_u32())
+    b.push_u32_le(ichor.input.Tape.len(tape).to_u32())
+    b.push_u32_le(ichor.hash.Log.len(log).to_u32())
+    b.push_u64_le(ichor.input.Tape.len(tape) * 4u64)
+    b.push_u32_le(0u32)
+    let i: u64 = 0u64
+    let words: [u32] = ichor.input.Tape.words(tape)
+    while i < words.len() {
+        b.push_u32_le(words[i])
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < ichor.hash.Log.len(log) {
+        let c: view ichor.hash.Checkpoint = ichor.hash.Log.at(log, k)
+        b.push_u64_le(ichor.hash.Checkpoint.tick_of(c))
+        b.push_bytes(ichor.hash.Checkpoint.world_hash(c))
+        let g: u64 = 0u64
+        while g < ichor.arena.COMP_COUNT {
+            b.push_u64_le(ichor.hash.Checkpoint.comp_digest(c, g))
+            g += 1u64
+        }
+        let n: u64 = ichor.hash.Checkpoint.ent_count(c)
+        b.push_u32_le(n.to_u32())
+        let e: u64 = 0u64
+        while e < n {
+            let d: ichor.hash.EntityDigest = ichor.hash.Checkpoint.ent_at(c, e)
+            b.push_u32_le(d.handle)
+            b.push_u32_le(d.digest)
+            e += 1u64
+        }
+        k += 1u64
+    }
+    let trailer: [u8; 32] = std.hash.blake3(b.view_of())
+    b.push_bytes(trailer)
+    let out: Vec<u8> = []
+    out.push_bytes(b.view_of())
+    out
+}
+
+// ---- decoding --------------------------------------------------------------------------
+
+priv fn u32_at(b: [u8], off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v |= b[off + i].to_u32() << (i * 8u64).to_u32()
+        i += 1u64
+    }
+    v
+}
+
+priv fn u64_at(b: [u8], off: u64) -> u64 {
+    let lo: u64 = u32_at(b, off).to_u64()
+    let hi: u64 = u32_at(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn seed_of(bytes: [u8]) -> u64 fails { Bad } {
+    if bytes.len() < HEADER_BYTES { fail Bad { what: "replay is shorter than its header" } }
+    u64_at(bytes, 16u64)
+}
+
+pub fn tick_count_of(bytes: [u8]) -> u64 fails { Bad } {
+    if bytes.len() < HEADER_BYTES { fail Bad { what: "replay is shorter than its header" } }
+    u64_at(bytes, 24u64)
+}
+
+/// Verifies a replay: re-simulates it and reports the first divergence, if any.
+pub fn verify(bytes: [u8]) -> (Divergence, u64) fails { Bad } {
+    if bytes.len() < HEADER_BYTES + 32u64 { fail Bad { what: "replay is shorter than its header" } }
+    let magic_ok: bool = bytes[0u64] == MAGIC[0] && bytes[1u64] == MAGIC[1] && bytes[2u64] == MAGIC[2] && bytes[3u64] == MAGIC[3] && bytes[4u64] == MAGIC[4] && bytes[5u64] == MAGIC[5] && bytes[6u64] == MAGIC[6] && bytes[7u64] == MAGIC[7]
+    if !magic_ok { fail Bad { what: "not an Ichor replay (bad magic)" } }
+    let version: u32 = u32_at(bytes, 8u64)
+    if version != ichor.sim.ENGINE_VERSION {
+        fail Bad { what: "replay was written by a different engine version" }
+    }
+    let seed: u64 = u64_at(bytes, 16u64)
+    let ticks: u64 = u64_at(bytes, 24u64)
+    let interval: u64 = u32_at(bytes, 32u64).to_u64()
+    let cps: u64 = u32_at(bytes, 40u64).to_u64()
+    let tape_bytes: u64 = u64_at(bytes, 44u64)
+    let tape_off: u64 = HEADER_BYTES
+    let body_end: u64 = bytes.len() - 32u64
+    if tape_off + tape_bytes > body_end { fail Bad { what: "tape runs past the end of the file" } }
+    let trailer: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if trailer[i] != bytes[body_end + i] { fail Bad { what: "replay checksum does not match its contents" } }
+        i += 1u64
+    }
+
+    // Recorded checkpoints live after the tape.
+    let cp_off: u64 = tape_off + tape_bytes
+    let tape: ichor.input.Tape = ichor.input.Tape.with_capacity(ticks)
+    let t: u64 = 0u64
+    while t < ticks {
+        tape.push(u32_at(bytes, tape_off + t * 4u64))
+        t += 1u64
+    }
+
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let off: u64 = cp_off
+    let k: u64 = 0u64
+    if cps > 0u64 {
+        // The opener checkpoint is the start state (tick 0).
+        let c0: Divergence = compare_at(a, bytes, off, k)
+        if c0.found { return (c0, ticks) }
+        off += checkpoint_bytes(bytes, off)
+        k += 1u64
+    }
+    let div: Divergence = Divergence.none()
+    let at: u64 = 0u64
+    while at < ticks {
+        ichor.arena.tick(mut a, ichor.input.Tape.at(tape, at))
+        let tick_now: u64 = ichor.arena.tick_of(a)
+        if (tick_now % interval) == 0u64 && k < cps {
+            div = compare_at(a, bytes, off, k)
+            if div.found { break }
+            off += checkpoint_bytes(bytes, off)
+            k += 1u64
+        }
+        at += 1u64
+    }
+    (div, ticks)
+}
+
+/// Size of one checkpoint record starting at `off`.
+priv fn checkpoint_bytes(bytes: [u8], off: u64) -> u64 {
+    let count: u64 = u32_at(bytes, off + 40u64 + 8u64 * 8u64).to_u64()
+    40u64 + 8u64 * 8u64 + 4u64 + count * 8u64
+}
+
+/// Compares the live state at `a` with the checkpoint record at `off`.
+priv fn compare_at(a: ichor.arena.Arena, bytes: [u8], off: u64, idx: u64) -> Divergence {
+    let recorded_tick: u64 = u64_at(bytes, off)
+    let live: ichor.hash.Checkpoint = ichor.hash.checkpoint(a)
+    let live_hash: [u8; 32] = ichor.hash.Checkpoint.world_hash(live)
+    let same: bool = true
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if bytes[off + 8u64 + i] != live_hash[i] { same = false }
+        i += 1u64
+    }
+    if same { return Divergence.none() }
+
+    let d: Divergence = Divergence.none()
+    d.found = true
+    d.tick = recorded_tick
+    d.actual = live_hash
+    let w: [u8; 32] = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        d.expected[j] = bytes[off + 8u64 + j]
+        w[j] = bytes[off + 8u64 + j]
+        j += 1u64
+    }
+    d.entity_a = idx.to_u32()
+    d.entity_b = idx.to_u32()
+
+    // First differing component group.
+    let g: u64 = 0u64
+    d.component = ichor.arena.COMP_COUNT
+    while g < ichor.arena.COMP_COUNT {
+        let rec: u64 = u64_at(bytes, off + 40u64 + g * 8u64)
+        let now: u64 = ichor.hash.Checkpoint.comp_digest(live, g)
+        if rec != now && d.component == ichor.arena.COMP_COUNT {
+            d.component = g
+            d.entity_a = (rec & 0xffff_ffffu64).to_u32()
+            d.entity_b = (now & 0xffff_ffffu64).to_u32()
+        }
+        g += 1u64
+    }
+
+    // First entity whose own digest differs, matched by handle.
+    let count: u64 = u32_at(bytes, off + 40u64 + 8u64 * 8u64).to_u64()
+    let base: u64 = off + 40u64 + 8u64 * 8u64 + 4u64
+    let e: u64 = 0u64
+    while e < count {
+        let rec_handle: u32 = u32_at(bytes, base + e * 8u64)
+        let rec_digest: u32 = u32_at(bytes, base + e * 8u64 + 4u64)
+        let slot: u64 = (rec_handle & 0xffffu32).to_u64()
+        if slot < ichor.arena.slot_count(a) && ichor.arena.is_live(a, slot) {
+            let now: u32 = ichor.hash.entity(a, slot)
+            if now != rec_digest {
+                d.entity = rec_handle
+                d.entity_a = rec_digest
+                d.entity_b = now
+                break
+            }
+        } else {
+            d.entity = rec_handle
+            d.entity_a = rec_digest
+            d.entity_b = 0xffff_fffeu32
+            break
+        }
+        e += 1u64
+    }
+    d
+}
+
+/// Recomputes and rewrites the trailer checksum. Used by tests that craft a file whose
+/// contents are intact but whose simulation differs (a stand-in for a build-level change).
+pub fn reseal(mut bytes: Vec<u8>) {
+    let n: u64 = bytes.len()
+    if n < 40u64 { return }
+    let body_end: u64 = n - 32u64
+    let h: [u8; 32] = std.hash.blake3(bytes.view_of()[0u64..body_end])
+    let tail: [u8] = bytes.items.slice_mut(body_end, n)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        tail[i] = h[i]
+        i += 1u64
+    }
+}
+
+/// Reads just the input tape out of a replay file (used by the playback viewer).
+pub fn tape_of(bytes: [u8]) -> ichor.input.Tape fails { Bad } {
+    if bytes.len() < HEADER_BYTES + 32u64 { fail Bad { what: "replay is shorter than its header" } }
+    let ticks: u64 = u64_at(bytes, 24u64)
+    let tape_bytes: u64 = u64_at(bytes, 44u64)
+    let tape_off: u64 = HEADER_BYTES
+    if tape_off + tape_bytes > bytes.len() - 32u64 { fail Bad { what: "tape runs past the end of the file" } }
+    let tape: ichor.input.Tape = ichor.input.Tape.with_capacity(ticks)
+    let t: u64 = 0u64
+    while t < ticks {
+        tape.push(u32_at(bytes, tape_off + t * 4u64))
+        t += 1u64
+    }
+    tape
+}
+
+/// Header-only parse: `(seed, tick_count)` with magic, version and checksum validated.
+pub fn parse_header(bytes: [u8]) -> (u64, u64) fails { Bad } {
+    if bytes.len() < HEADER_BYTES + 32u64 { fail Bad { what: "replay is shorter than its header" } }
+    let magic_ok: bool = bytes[0u64] == MAGIC[0] && bytes[1u64] == MAGIC[1] && bytes[2u64] == MAGIC[2] && bytes[3u64] == MAGIC[3]
+    if !magic_ok { fail Bad { what: "not an Ichor replay (bad magic)" } }
+    let version: u32 = u32_at(bytes, 8u64)
+    if version != ichor.sim.ENGINE_VERSION { fail Bad { what: "replay was written by a different engine version" } }
+    let body_end: u64 = bytes.len() - 32u64
+    let trailer: [u8; 32] = std.hash.blake3(bytes[0u64..body_end])
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if trailer[i] != bytes[body_end + i] { fail Bad { what: "replay checksum does not match its contents" } }
+        i += 1u64
+    }
+    (u64_at(bytes, 16u64), u64_at(bytes, 24u64))
+}

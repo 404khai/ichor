@@ -1,0 +1,6 @@
+Package {
+    name: "ichor-web"
+    version: "0.1.0"
+    deps: [Dep { name: "ichor", source: .Path { path: "../engine" } }]
+    ffi: Ffi { symbols: ["ic_*"] }
+}

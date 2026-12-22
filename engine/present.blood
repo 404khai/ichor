@@ -1,0 +1,335 @@
+/// Scene drawing: turns one [[ichor.arena.Arena]] plus an interpolation factor into pixels.
+///
+/// Everything here is presentation. It reads the sim through read-only accessors, keeps its
+/// own interpolation and camera state, and may seed cosmetic sparks from its own stream. A
+/// bug in this file can make a frame ugly; it cannot change a simulation hash.
+namespace ichor.present
+
+pub const BG_TOP: ichor.render.Rgb = ichor.render.Rgb { r: 9u8, g: 13u8, b: 27u8 }
+pub const BG_BOTTOM: ichor.render.Rgb = ichor.render.Rgb { r: 20u8, g: 28u8, b: 50u8 }
+pub const GRID: ichor.render.Rgb = ichor.render.Rgb { r: 62u8, g: 96u8, b: 150u8 }
+pub const WALL: ichor.render.Rgb = ichor.render.Rgb { r: 33u8, g: 47u8, b: 82u8 }
+pub const WALL_EDGE: ichor.render.Rgb = ichor.render.Rgb { r: 104u8, g: 148u8, b: 216u8 }
+pub const TEAM_COLORS: [ichor.render.Rgb; 4] = [
+    ichor.render.Rgb { r: 96u8, g: 220u8, b: 255u8 },
+    ichor.render.Rgb { r: 255u8, g: 104u8, b: 196u8 },
+    ichor.render.Rgb { r: 255u8, g: 196u8, b: 84u8 },
+    ichor.render.Rgb { r: 132u8, g: 255u8, b: 132u8 },
+]
+pub const BULLET: ichor.render.Rgb = ichor.render.Rgb { r: 255u8, g: 246u8, b: 200u8 }
+pub const HEAL: ichor.render.Rgb = ichor.render.Rgb { r: 118u8, g: 255u8, b: 186u8 }
+pub const AMMO: ichor.render.Rgb = ichor.render.Rgb { r: 255u8, g: 170u8, b: 92u8 }
+pub const WHITE: ichor.render.Rgb = ichor.render.Rgb { r: 255u8, g: 255u8, b: 255u8 }
+
+/// Camera zoom: 1.7 pixels per arena pixel, i.e. a ~28x16 cell window on a 480x270 frame.
+pub const ZOOM: f32 = 1.7
+
+@derive(Copy)
+pub struct Cam {
+    x: f32
+    y: f32
+    scale: f32
+}
+
+pub fn Cam.at(x: f32, y: f32) -> Cam {
+    Cam { x: x, y: y, scale: ZOOM }
+}
+
+pub fn Cam.sx(c: Cam, xs: i32) -> f32 {
+    (xs.to_f32() - c.x) * ichor.render.PX_PER_SUB * c.scale + ichor.render.FB_W.to_f32() * 0.5
+}
+
+pub fn Cam.sy(c: Cam, ys: i32) -> f32 {
+    (ys.to_f32() - c.y) * ichor.render.PX_PER_SUB * c.scale + ichor.render.FB_H.to_f32() * 0.5
+}
+
+pub fn Cam.len(c: Cam, sub: i32) -> f32 {
+    sub.to_f32() * ichor.render.PX_PER_SUB * c.scale
+}
+
+/// Presentation-side interpolation and camera state, indexed by slot.
+pub struct Present {
+    prev_x: Vec<i32>
+    prev_y: Vec<i32>
+    cur_x: Vec<i32>
+    cur_y: Vec<i32>
+    age: Vec<u32>
+    cam_x: f32
+    cam_y: f32
+    cam_ready: bool
+}
+
+pub fn Present.new() -> Present {
+    Present {
+        prev_x: []
+        prev_y: []
+        cur_x: []
+        cur_y: []
+        age: []
+        cam_x: ichor.arena.W_SUB.to_f32() * 0.5
+        cam_y: ichor.arena.H_SUB.to_f32() * 0.5
+        cam_ready: false
+    }
+}
+
+pub fn Present.sync(mut p: Present, a: ichor.arena.Arena) {
+    let n: u64 = ichor.arena.slot_count(a)
+    while p.prev_x.len() < n {
+        p.prev_x.push(0)
+        p.prev_y.push(0)
+        p.cur_x.push(0)
+        p.cur_y.push(0)
+        p.age.push(0u32)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ichor.arena.is_live(a, i) {
+            let v: ichor.arena.EntityView = ichor.arena.view(a, i)
+            p.prev_x[i] = if p.age[i] == 0u32 { v.px } else { p.cur_x[i] }
+            p.prev_y[i] = if p.age[i] == 0u32 { v.py } else { p.cur_y[i] }
+            p.cur_x[i] = v.px
+            p.cur_y[i] = v.py
+            p.age[i] += 1u32
+        }
+        i += 1u64
+    }
+}
+
+fn lerp_sub(prev: i32, cur: i32, alpha: f32) -> i32 {
+    ichor.render.lerpf(prev.to_f32(), cur.to_f32(), alpha).to_i32()
+}
+
+priv fn ex(p: Present, i: u64, alpha: f32) -> i32 {
+    lerp_sub(p.prev_x[i], p.cur_x[i], alpha)
+}
+
+priv fn ey(p: Present, i: u64, alpha: f32) -> i32 {
+    lerp_sub(p.prev_y[i], p.cur_y[i], alpha)
+}
+
+/// Frames the camera on the human duellist (or the arena centre when they are down).
+fn update_camera(mut p: Present, a: ichor.arena.Arena, alpha: f32) -> Cam {
+    let h: ichor.ecs.Handle = ichor.arena.human_handle(a)
+    let hs: u64 = h.slot.to_u64()
+    let tx: f32 = p.cam_x
+    let ty: f32 = p.cam_y
+    if hs < ichor.arena.slot_count(a) && ichor.arena.is_player_alive(a, hs) {
+        tx = ex(p, hs, alpha).to_f32()
+        ty = ey(p, hs, alpha).to_f32()
+    }
+    let half_w: f32 = ichor.render.FB_W.to_f32() * 0.5 / (ichor.render.PX_PER_SUB * ZOOM)
+    let half_h: f32 = ichor.render.FB_H.to_f32() * 0.5 / (ichor.render.PX_PER_SUB * ZOOM)
+    tx = ichor.render.clampf(tx, half_w, ichor.arena.W_SUB.to_f32() - half_w)
+    ty = ichor.render.clampf(ty, half_h, ichor.arena.H_SUB.to_f32() - half_h)
+    if !p.cam_ready {
+        p.cam_x = tx
+        p.cam_y = ty
+        p.cam_ready = true
+    } else {
+        p.cam_x = ichor.render.lerpf(p.cam_x, tx, 0.22)
+        p.cam_y = ichor.render.lerpf(p.cam_y, ty, 0.22)
+    }
+    Cam.at(p.cam_x, p.cam_y)
+}
+
+/// Draws one frame. `alpha` in `0..1` interpolates from the previous tick to the current one.
+pub fn draw(mut fb: ichor.render.Fb, mut p: Present, a: ichor.arena.Arena, alpha: f32) {
+    // A host may draw before it has ever ticked; make sure the interpolation cache covers
+    // every slot before indexing it. Presentation state is ours to repair, never the sim's.
+    if p.cur_x.len() < ichor.arena.slot_count(a) {
+        Present.sync(mut p, a)
+    }
+    let cam: Cam = update_camera(mut p, a, alpha)
+    fb.backdrop(BG_TOP, BG_BOTTOM)
+
+    let tick: u64 = ichor.arena.tick_of(a)
+    draw_grid(mut fb, cam)
+    draw_walls(mut fb, cam)
+
+    let n: u64 = ichor.arena.slot_count(a)
+    let i: u64 = 0u64
+    while i < n {
+        if ichor.arena.is_live(a, i) {
+            let v: ichor.arena.EntityView = ichor.arena.view(a, i)
+            if v.kind == ichor.arena.KIND_PICKUP {
+                draw_pickup(mut fb, p, cam, i, v, alpha, tick)
+            } else if v.kind == ichor.arena.KIND_BULLET {
+                draw_bullet(mut fb, p, cam, i, v, alpha)
+            }
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < n {
+        if ichor.arena.is_live(a, i) {
+            let v: ichor.arena.EntityView = ichor.arena.view(a, i)
+            if v.kind == ichor.arena.KIND_PLAYER && v.hp > 0 {
+                draw_player(mut fb, p, cam, i, v, alpha, tick)
+            }
+        }
+        i += 1u64
+    }
+    fb.vignette(0.5)
+}
+
+priv fn team_color(team: u8) -> ichor.render.Rgb {
+    TEAM_COLORS[team.to_u64() % 4u64]
+}
+
+fn draw_grid(mut fb: ichor.render.Fb, cam: Cam) {
+    let cell: f32 = ichor.render.PX_PER_SUB * ichor.math.SUB.to_f32() * cam.scale
+    let x0: f32 = cam.sx(0)
+    let y0: f32 = cam.sy(0)
+    // Horizontal and vertical arena cell lines, drawn only inside the arena box.
+    let kx: i32 = 0
+    while kx <= ichor.arena.W_CELLS {
+        let px: f32 = x0 + cell * kx.to_f32()
+        if px >= 0.0 && px <= ichor.render.FB_W.to_f32() {
+            fb.rect(px, ichor.render.maxf(y0, 0.0), 1.0, ichor.render.minf(ichor.render.FB_H.to_f32() - y0, ichor.render.FB_H.to_f32()), GRID, 0.16)
+        }
+        kx += 1
+    }
+    let ky: i32 = 0
+    while ky <= ichor.arena.H_CELLS {
+        let py: f32 = y0 + cell * ky.to_f32()
+        if py >= 0.0 && py <= ichor.render.FB_H.to_f32() {
+            fb.rect(ichor.render.maxf(x0, 0.0), py, ichor.render.minf(ichor.render.FB_W.to_f32() - x0, ichor.render.FB_W.to_f32()), 1.0, GRID, 0.16)
+        }
+        ky += 1
+    }
+    // Arena rim.
+    fb.rect(x0, y0, cell * ichor.arena.W_CELLS.to_f32(), 2.0, WALL_EDGE, 0.55)
+    fb.rect(x0, y0 + cell * ichor.arena.H_CELLS.to_f32() - 2.0, cell * ichor.arena.W_CELLS.to_f32(), 2.0, WALL_EDGE, 0.55)
+    fb.rect(x0, y0, 2.0, cell * ichor.arena.H_CELLS.to_f32(), WALL_EDGE, 0.55)
+    fb.rect(x0 + cell * ichor.arena.W_CELLS.to_f32() - 2.0, y0, 2.0, cell * ichor.arena.H_CELLS.to_f32(), WALL_EDGE, 0.55)
+}
+
+fn draw_walls(mut fb: ichor.render.Fb, cam: Cam) {
+    let k: u64 = 0u64
+    while k < ichor.arena.wall_count() {
+        let (wx, wy, ww, wh) = ichor.arena.wall_rect(k)
+        let x: f32 = cam.sx(wx)
+        let y: f32 = cam.sy(wy)
+        let w: f32 = cam.len(ww)
+        let h: f32 = cam.len(wh)
+        if x < ichor.render.FB_W.to_f32() && x + w > 0.0 && y < ichor.render.FB_H.to_f32() && y + h > 0.0 {
+            fb.glow(x + w * 0.5, y + h * 0.5, (w + h) * 0.46, WALL_EDGE, 0.13)
+            fb.rect(x, y, w, h, WALL, 1.0)
+            fb.rect(x + 1.5, y + 1.5, w - 3.0, h - 3.0, WALL.scale(1.25), 0.5)
+            fb.rect(x, y, w, 2.0, WALL_EDGE, 0.85)
+            fb.rect(x, y, 1.6, h, WALL_EDGE, 0.4)
+            fb.rect(x, y + h - 1.8, w, 1.8, ichor.render.rgb(10u8, 14u8, 28u8), 0.6)
+        }
+        k += 1u64
+    }
+}
+
+fn draw_bullet(mut fb: ichor.render.Fb, p: Present, cam: Cam, i: u64, v: ichor.arena.EntityView, alpha: f32) {
+    let x: f32 = cam.sx(ex(p, i, alpha))
+    let y: f32 = cam.sy(ey(p, i, alpha))
+    let tint: ichor.render.Rgb = if v.weapon == ichor.arena.WEAPON_LANCE {
+        ichor.render.rgb(190u8, 220u8, 255u8)
+    } else if v.weapon == ichor.arena.WEAPON_SCATTER {
+        ichor.render.rgb(255u8, 190u8, 140u8)
+    } else {
+        BULLET
+    }
+    let speed: f32 = std.f32.sqrt(v.vx.to_f32() * v.vx.to_f32() + v.vy.to_f32() * v.vy.to_f32())
+    if speed > 0.0 {
+        let ux: f32 = v.vx.to_f32() / speed
+        let uy: f32 = v.vy.to_f32() / speed
+        let len: f32 = cam.len(320)
+        fb.line(x - ux * len, y - uy * len, x, y, 2.0 * cam.scale, tint, 0.32)
+    }
+    fb.glow(x, y, 8.0 * cam.scale, tint, 0.5)
+    fb.circle(x, y, 2.0 * cam.scale, WHITE, 1.0)
+}
+
+fn draw_pickup(mut fb: ichor.render.Fb, p: Present, cam: Cam, i: u64, v: ichor.arena.EntityView, alpha: f32, tick: u64) {
+    let x: f32 = cam.sx(ex(p, i, alpha))
+    let y: f32 = cam.sy(ey(p, i, alpha))
+    let pulse: f32 = 0.5 + 0.5 * std.f32.sin((tick.to_f32() / 60.0) * 6.2831855 + i.to_f32())
+    let tint: ichor.render.Rgb = if v.pickup_kind == 0u8 { HEAL } else { AMMO }
+    let r: f32 = cam.len(ichor.arena.PICKUP_R)
+    fb.glow(x, y, r * 3.4, tint, 0.3)
+    fb.arc(x, y, r * (1.15 + pulse * 0.25), 2.0, 0.0, 6.2831855, tint, 0.55)
+    fb.circle(x, y, r * 0.62, tint, 0.95)
+    fb.circle(x, y, r * 0.26, WHITE, 0.9)
+}
+
+fn draw_player(mut fb: ichor.render.Fb, p: Present, cam: Cam, i: u64, v: ichor.arena.EntityView, alpha: f32, tick: u64) {
+    let x: f32 = cam.sx(ex(p, i, alpha))
+    let y: f32 = cam.sy(ey(p, i, alpha))
+    let c: ichor.render.Rgb = team_color(v.team)
+    let body_r: f32 = cam.len(ichor.arena.PLAYER_R) * 1.18
+
+    if v.dash_t > 0 {
+        let bx: f32 = x - v.vx.to_f32() * ichor.render.PX_PER_SUB * 2.2
+        let by: f32 = y - v.vy.to_f32() * ichor.render.PX_PER_SUB * 2.2
+        fb.line(bx, by, x, y, body_r * 1.3, c, 0.22)
+    }
+
+    fb.ellipse(x, y + body_r * 0.8, body_r * 1.1, body_r * 0.45, ichor.render.rgb(0u8, 0u8, 0u8), 0.42)
+    fb.glow(x, y, body_r * 3.0, c, 0.26)
+    fb.circle(x, y, body_r, c.scale(0.92), 1.0)
+    fb.circle(x - body_r * 0.22, y - body_r * 0.26, body_r * 0.62, c.mix(WHITE, 0.45), 0.5)
+    fb.circle(x, y, body_r * 0.24, WHITE, 0.95)
+
+    let ax: f32 = ichor.math.q16_to_f32(v.aimx)
+    let ay: f32 = ichor.math.q16_to_f32(v.aimy)
+    fb.line(x + ax * body_r * 0.9, y + ay * body_r * 0.9, x + ax * body_r * 2.5, y + ay * body_r * 2.5, 1.7 * cam.scale, WHITE, 0.7)
+
+    let frac: f32 = ichor.render.clampf(v.hp.to_f32() / ichor.arena.PLAYER_HP.to_f32(), 0.0, 1.0)
+    let hp_c: ichor.render.Rgb = if frac > 0.6 {
+        ichor.render.rgb(150u8, 255u8, 200u8)
+    } else if frac > 0.3 {
+        ichor.render.rgb(255u8, 210u8, 110u8)
+    } else {
+        ichor.render.rgb(255u8, 110u8, 110u8)
+    }
+    let from: f32 = -1.5707963
+    fb.arc(x, y, body_r + 1.6 * cam.scale, 1.9 * cam.scale, 0.0, 6.2831855, ichor.render.rgb(6u8, 9u8, 20u8), 0.55)
+    fb.arc(x, y, body_r + 1.6 * cam.scale, 1.4 * cam.scale, from, from + 6.2831855 * frac, hp_c, 0.95)
+
+    // Muzzle flash: the first frames of a cooldown are the shot leaving the barrel.
+    let cd: i32 = if v.weapon == ichor.arena.WEAPON_PULSE {
+        ichor.arena.WEAPON_CD[0]
+    } else if v.weapon == ichor.arena.WEAPON_SCATTER {
+        ichor.arena.WEAPON_CD[1]
+    } else {
+        ichor.arena.WEAPON_CD[2]
+    }
+    if v.cooldown + 3 > cd {
+        fb.glow(x + ax * body_r * 2.2, y + ay * body_r * 2.2, body_r * 1.6, WHITE, 0.45)
+    }
+
+    if v.shield > 0 {
+        fb.arc(x, y, body_r + 7.0 * cam.scale, 1.6 * cam.scale, 0.0, 6.2831855, ichor.render.rgb(150u8, 200u8, 255u8), 0.55)
+    }
+
+    if v.hp * 4 < ichor.arena.PLAYER_HP {
+        let seed: u64 = tick * 0x9e37_79b9u64 + i * 0x85eb_ca6bu64
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let h: u64 = ichor.rng.mix(seed, k)
+            let ang: f32 = (h & 0xffffu64).to_f32() / 65536.0 * 6.2831855
+            let rad: f32 = body_r * (0.7 + ((h >> 16u64) & 0xffu64).to_f32() / 255.0)
+            fb.circle(x + std.f32.cos(ang) * rad, y + std.f32.sin(ang) * rad, 1.2 * cam.scale, ichor.render.rgb(255u8, 120u8, 90u8), 0.55)
+            k += 1u64
+        }
+    }
+}
+
+/// The camera used by the most recent frame: hosts use it to map pointer pixels to the arena.
+pub fn Present.camera(p: Present) -> Cam {
+    Cam.at(p.cam_x, p.cam_y)
+}
+
+pub fn Cam.world_x(c: Cam, px: f32) -> f32 {
+    c.x + (px - ichor.render.FB_W.to_f32() * 0.5) / (ichor.render.PX_PER_SUB * c.scale)
+}
+
+pub fn Cam.world_y(c: Cam, py: f32) -> f32 {
+    c.y + (py - ichor.render.FB_H.to_f32() * 0.5) / (ichor.render.PX_PER_SUB * c.scale)
+}

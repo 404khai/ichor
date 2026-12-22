@@ -1,0 +1,192 @@
+/// `ichor` native CLI: headless runs, replay verification and the determinism self-test.
+///
+/// ```text
+/// ichor selftest [--seed N] [--ticks N]      the invariant, end to end
+/// ichor run [--seed N] [--ticks N] [--record PATH] [--scripted]
+/// ichor verify PATH                          re-simulate a replay, name any divergence
+/// ```
+namespace ichor
+
+fn write(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn writeln(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn num(s: str) -> u64 {
+    let v: u64 = 0u64
+    try {
+        v = std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => v = 0u64,
+        std.Overflow { .. } => v = 0u64,
+    }
+    v
+}
+
+priv fn arg_of(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return num(args[i + 1u64])
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+priv fn str_arg(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, ichor.replay.Bad } {
+    let args: Vec<str> = std.os.args()
+    let verb: str = if args.len() == 0u64 { "selftest" } else { args[0u64] }
+    if verb == "selftest" {
+        selftest(args)?
+    } else if verb == "run" {
+        run_cmd(args)?
+    } else if verb == "frame" {
+        frame_cmd(args)?
+    } else if verb == "verify" {
+        verify_cmd(args)?
+    } else {
+        writeln("ichor: unknown verb; try selftest | run | verify")?
+    }
+}
+
+priv fn selftest(args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ichor.replay.Bad } {
+    let seed: u64 = arg_of(args, "--seed", 0x1c4a_7b3d_9e2f_0011u64)
+    let ticks: u64 = arg_of(args, "--ticks", 10000u64)
+    let tape = ichor.input.scripted(seed, ticks)
+
+    let t0: u64 = std.sys.Clock.now()
+    let a = ichor.sim.run(seed, tape, ticks)
+    let t1: u64 = std.sys.Clock.now()
+    let b = ichor.sim.run(seed, tape, ticks)
+    let t2: u64 = std.sys.Clock.now()
+
+    write("run A  final ") ?
+    writeln(ichor.sim.Outcome.final_hex(a))?
+    write("run B  final ") ?
+    writeln(ichor.sim.Outcome.final_hex(b))?
+    let same: bool = ichor.sim.Outcome.chain_hex(a) == ichor.sim.Outcome.chain_hex(b)
+    if same { writeln("determinism: identical hash chains")? } else { writeln("determinism: MISMATCH")? }
+
+    let ms_a: u64 = (t1 - t0) / 1_000_000u64
+    let ms_b: u64 = (t2 - t1) / 1_000_000u64
+    let usec: u64 = (t2 - t1) / 1000u64
+    let per_tick: u64 = if usec > 0u64 { usec / ticks } else { 0u64 }
+    let line: str = "speed: run A "
+    std.text.push_u64(mut line, ms_a)
+    line.push(" ms, run B ")
+    std.text.push_u64(mut line, ms_b)
+    line.push(" ms, ")
+    std.text.push_u64(mut line, per_tick)
+    line.push(" us/tick")
+    writeln(line)?
+
+    let (o, log) = ichor.sim.run_checked(seed, tape, ticks)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    let (div, _ticks) = ichor.replay.verify(bytes.view_of())?
+    let head: str = "replay "
+    std.text.push_u64(mut head, bytes.len())
+    head.push(" bytes, ")
+    write(head)?
+    writeln(ichor.replay.Divergence.describe(div))?
+    let sc: str = "score "
+    std.text.push_u64(mut sc, o.score0.to_u64())
+    sc.push(" ")
+    std.text.push_u64(mut sc, ichor.sim.Outcome.score(o, 1u64).to_u64())
+    sc.push(" ")
+    std.text.push_u64(mut sc, ichor.sim.Outcome.score(o, 2u64).to_u64())
+    sc.push(" ")
+    std.text.push_u64(mut sc, ichor.sim.Outcome.score(o, 3u64).to_u64())
+    writeln(sc)?
+}
+
+priv fn run_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.replay.Bad } {
+    let seed: u64 = arg_of(args, "--seed", 7u64)
+    let ticks: u64 = arg_of(args, "--ticks", 3600u64)
+    let out: str = str_arg(args, "--record")
+    let tape = ichor.input.scripted(seed, ticks)
+    let (o, log) = ichor.sim.run_checked(seed, tape, ticks)
+    if out.len() > 0u64 {
+        let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+        std.sys.Fs.write(out, bytes)?
+        write("wrote ") ?
+        write(out)?
+        write(" (") ?
+        let sz: str = ""
+        std.text.push_u64(mut sz, bytes.len())
+        write(sz)?
+        writeln(" bytes)")?
+    }
+}
+
+priv fn verify_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.replay.Bad } {
+    if args.len() < 2u64 {
+        writeln("ichor verify needs a replay path")?
+        return
+    }
+    let path: str = args[1u64].clone()
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let (div, ticks) = ichor.replay.verify(bytes.view_of())?
+    writeln(ichor.replay.Divergence.describe(div))?
+    let line: str = "ticks "
+    std.text.push_u64(mut line, ticks)
+    writeln("")?
+}
+
+/// Heapless-path frame dump: renders one frame as a binary PPM so artwork can be inspected
+/// without a browser (and used by the golden-frame regression test).
+priv fn frame_cmd(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let seed: u64 = arg_of(args, "--seed", 7u64)
+    let ticks: u64 = arg_of(args, "--ticks", 600u64)
+    let alpha_num: u64 = arg_of(args, "--alpha", 256u64)
+    let out: str = str_arg(args, "--out")
+    let tape = ichor.input.scripted(seed, ticks)
+    let a = ichor.arena.start(seed)
+    let pres = ichor.present.Present.new()
+    let t: u64 = 0u64
+    while t < ticks {
+        ichor.arena.tick(mut a, ichor.input.Tape.at(tape, t))
+        ichor.present.Present.sync(mut pres, a)
+        t += 1u64
+    }
+    let fb = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    ichor.present.draw(mut fb, mut pres, a, alpha_num.to_f32() / 256.0)
+    let path: str = if out.len() > 0u64 { out } else { "/tmp/ichor.ppm" }
+    let bytes: Vec<u8> = ppm(fb)
+    std.sys.Fs.write(path, bytes)?
+    let line: str = "wrote "
+    line.push(path)
+    line.push(" ")
+    std.text.push_u64(mut line, bytes.len())
+    writeln(line)?
+}
+
+priv fn ppm(f: ichor.render.Fb) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head: str = "P6\n480 270\n255\n"
+    out.push_bytes(std.bytes.of_str(head))
+    let px: [u8] = ichor.render.Fb.pixels(f)
+    let i: u64 = 0u64
+    while i < px.len() {
+        out.push(px[i])
+        out.push(px[i + 1u64])
+        out.push(px[i + 2u64])
+        i += 4u64
+    }
+    out
+}

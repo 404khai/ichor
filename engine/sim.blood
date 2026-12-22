@@ -1,0 +1,94 @@
+/// Simulation driver: the only way a run is supposed to advance ticks.
+///
+/// [[run]] and [[run_checked]] take a seed and a tape and nothing else, so a headless test, the
+/// native CLI and the browser host all execute the same code path. No clock is read here; the
+/// tick counter is state.
+namespace ichor.sim
+
+pub const ENGINE_VERSION: u32 = 1u32
+pub const TICK_HZ: u32 = 60u32
+
+/// Result of a scripted run: the final state hash and a hash of the whole checkpoint chain.
+pub struct Outcome {
+    final_hash: [u8; 32]
+    chain_hash: [u8; 32]
+    tick: u64
+    entities: u64
+    shots: u32
+    hits: u32
+    score0: i32
+    score1: i32
+    score2: i32
+    score3: i32
+}
+
+pub fn Outcome.final_hex(o: Outcome) -> str {
+    ichor.hash.hex32(o.final_hash)
+}
+
+pub fn Outcome.chain_hex(o: Outcome) -> str {
+    ichor.hash.hex32(o.chain_hash)
+}
+
+pub fn Outcome.tick(o: Outcome) -> u64 {
+    o.tick
+}
+
+pub fn Outcome.entities(o: Outcome) -> u64 {
+    o.entities
+}
+
+pub fn Outcome.score(o: Outcome, p: u64) -> i32 {
+    if p == 0u64 { return o.score0 }
+    if p == 1u64 { return o.score1 }
+    if p == 2u64 { return o.score2 }
+    o.score3
+}
+
+/// Advances `a` by one tick using one packed input word. This is the whole interface between
+/// input and simulation: `(state, input)` in, `state` out, no host service involved.
+pub fn step(mut a: ichor.arena.Arena, bits: u32) {
+    ichor.arena.tick(mut a, bits)
+}
+
+pub fn start(seed: u64) -> ichor.arena.Arena {
+    ichor.arena.start(seed)
+}
+
+/// Runs `ticks` ticks and folds every checkpoint hash into one chain digest.
+pub fn run(seed: u64, tape: ichor.input.Tape, ticks: u64) -> Outcome {
+    let (o, _log) = run_checked(seed, tape, ticks)
+    o
+}
+
+/// Same run, keeping the checkpoint log for replay writing and divergence reports.
+pub fn run_checked(seed: u64, tape: ichor.input.Tape, ticks: u64) -> (Outcome, ichor.hash.Log) {
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let log: ichor.hash.Log = ichor.hash.Log.new()
+    let chain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ticks / 4u64 * 32u64)
+    ichor.hash.Log.record(mut log, a)
+    chain.push_bytes(ichor.hash.world(a))
+    let t: u64 = 0u64
+    while t < ticks {
+        let bits: u32 = ichor.input.Tape.at(tape, t)
+        ichor.arena.tick(mut a, bits)
+        if (ichor.arena.tick_of(a) % ichor.hash.HASH_INTERVAL) == 0u64 {
+            ichor.hash.Log.record(mut log, a)
+            chain.push_bytes(ichor.hash.world(a))
+        }
+        t += 1u64
+    }
+    let o: Outcome = Outcome {
+        final_hash: ichor.hash.world(a),
+        chain_hash: std.hash.blake3(chain.view_of()),
+        tick: ichor.arena.tick_of(a),
+        entities: ichor.arena.entity_count(a),
+        shots: ichor.arena.shots(a),
+        hits: ichor.arena.hit_count(a),
+        score0: ichor.arena.score(a, 0u64),
+        score1: ichor.arena.score(a, 1u64),
+        score2: ichor.arena.score(a, 2u64),
+        score3: ichor.arena.score(a, 3u64),
+    }
+    (o, log)
+}

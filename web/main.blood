@@ -1,0 +1,369 @@
+/// Browser host: thin Wasm export surface over the engine.
+///
+/// This package exists only to hand the deterministic simulation to a JavaScript host. It
+/// adds no simulation logic: every call below either forwards into [[ichor.arena]],
+/// [[ichor.replay]] or [[ichor.present]], or copies bytes into caller-owned buffers so the
+/// host never needs a pointer into Blood-owned storage.
+///
+/// ABI (all integers little-endian inside the shared memory):
+///
+/// ```text
+/// ic_open(seed_lo: u32, seed_hi: u32) -> u64 handle
+/// ic_close(handle) -> bool
+/// ic_reset(handle, seed_lo, seed_hi) -> u32            restart a live match
+/// ic_tick(handle, input_bits: u32) -> u32              advance one tick, returns tick
+/// ic_render(handle, alpha_q16: u32, out: [u8]) -> u32  write RGBA8 frame, returns bytes
+/// ic_hud(handle, out: [u32]) -> u32                    pack HUD words, returns count
+/// ic_replay_len(handle) -> u32
+/// ic_replay(handle, out: [u8]) -> u32                  copy the replay file out
+/// ic_load(handle, bytes: [u8]) -> i32                  load a replay for playback (ticks, or <0)
+/// ic_play_tick(handle) -> i32                          advance playback (tick, or -1 at end)
+/// ic_play_seek(handle, tick: u32) -> i32               restart playback at a tick
+/// ic_verify(bytes: [u8], out: [u8]) -> i32             -1 when the replay matches, else the
+///                                                      divergence tick; text goes into out
+/// ic_engine_version() -> u32
+/// ic_tick_hz() -> u32
+/// ```
+namespace ichor.web
+
+pub const MODE_LIVE: u8 = 0u8
+pub const MODE_PLAYBACK: u8 = 1u8
+
+struct Session {
+    arena: ichor.arena.Arena
+    tape: ichor.input.Tape
+    log: ichor.hash.Log
+    pres: ichor.present.Present
+    fb: ichor.render.Fb
+    seed: u64
+    mode: u8
+    playhead: u64
+    play_ticks: u64
+}
+
+pub fn version() -> u32 {
+    ichor.sim.ENGINE_VERSION
+}
+
+@export("ic_engine_version")
+pub fn c_engine_version() -> u32 {
+    ichor.sim.ENGINE_VERSION
+}
+
+@export("ic_tick_hz")
+pub fn c_tick_hz() -> u32 {
+    ichor.sim.TICK_HZ
+}
+
+priv fn fresh(seed: u64) -> Session {
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let log: ichor.hash.Log = ichor.hash.Log.new()
+    ichor.hash.Log.record(mut log, a)
+    Session {
+        arena: a
+        tape: ichor.input.Tape.with_capacity(7200u64)
+        log: log
+        pres: ichor.present.Present.new()
+        fb: ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+        seed: seed
+        mode: MODE_LIVE
+        playhead: 0u64
+        play_ticks: 0u64
+    }
+}
+
+fn seed_of(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+@export("ic_open")
+pub fn c_open(seed_lo: u32, seed_hi: u32) -> u64 {
+    std.hot.box_new<Session>(fresh(seed_of(seed_lo, seed_hi)))
+}
+
+@export("ic_close")
+pub fn c_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}
+
+@export("ic_reset")
+pub fn c_reset(handle: u64, seed_lo: u32, seed_hi: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let s2: Session = fresh(seed_of(seed_lo, seed_hi))
+    let t: u32 = 0u32
+    std.hot.box_put<Session>(handle, move s2)
+    let _ = s
+    t
+}
+
+@export("ic_tick")
+pub fn c_tick(handle: u64, bits: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    if s.mode == MODE_LIVE {
+        ichor.arena.tick(mut s.arena, bits)
+        s.tape.push(bits)
+        let now: u64 = ichor.arena.tick_of(s.arena)
+        if (now % ichor.hash.HASH_INTERVAL) == 0u64 {
+            ichor.hash.Log.record(mut s.log, s.arena)
+        }
+        ichor.present.Present.sync(mut s.pres, s.arena)
+    }
+    let out: u32 = ichor.arena.tick_of(s.arena).to_u32()
+    std.hot.box_put<Session>(handle, move s)
+    out
+}
+
+@export("ic_render")
+pub fn c_render(handle: u64, alpha_q16: u32, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let alpha: f32 = ichor.render.clampf(alpha_q16.to_f32() / 65536.0, 0.0, 1.0)
+    ichor.present.draw(mut s.fb, mut s.pres, s.arena, alpha)
+    let frame: [u8] = ichor.render.Fb.pixels(s.fb)
+    let n: u64 = ichor.math.min_u64(frame.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = frame[i]
+        i += 1u64
+    }
+    std.hot.box_put<Session>(handle, move s)
+    n.to_u32()
+}
+
+@export("ic_hud")
+pub fn c_hud(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let a: ichor.arena.Arena = s.arena
+    let h: ichor.ecs.Handle = ichor.arena.human_handle(a)
+    let hs: u64 = h.slot.to_u64()
+    let words: Vec<u32> = []
+    words.push(ichor.arena.tick_of(a).to_u32())
+    if hs < ichor.arena.slot_count(a) {
+        let v: ichor.arena.EntityView = ichor.arena.view(a, hs)
+        words.push(v.hp.to_u32())
+        words.push(v.ammo.to_u32())
+        words.push(v.weapon.to_u32())
+        words.push(v.shield.to_u32())
+        words.push(v.dash_t.to_u32())
+        words.push(v.respawn.to_u32())
+        words.push(if v.hp > 0 { 1u32 } else { 0u32 })
+    } else {
+        let k: u32 = 0u32
+        while k < 7u32 {
+            words.push(0u32)
+            k += 1u32
+        }
+    }
+    let p: u64 = 0u64
+    while p < 4u64 {
+        words.push(ichor.arena.score(a, p).to_u32())
+        p += 1u64
+    }
+    words.push(ichor.arena.shots(a))
+    words.push(ichor.arena.hit_count(a))
+    words.push(s.mode.to_u32())
+    words.push(s.playhead.to_u32())
+    words.push(s.play_ticks.to_u32())
+    words.push(ichor.arena.entity_count(a).to_u32())
+    let n: u64 = ichor.math.min_u64(words.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = words[i]
+        i += 1u64
+    }
+    std.hot.box_put<Session>(handle, move s)
+    n.to_u32()
+}
+
+@export("ic_replay_len")
+pub fn c_replay_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let out: u32 = if s.mode == MODE_LIVE {
+        ichor.replay.encode(s.seed, s.tape, s.log).len().to_u32()
+    } else {
+        0u32
+    }
+    std.hot.box_put<Session>(handle, move s)
+    out
+}
+
+@export("ic_replay")
+pub fn c_replay(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let n: u64 = 0u64
+    if s.mode == MODE_LIVE {
+        let bytes: Vec<u8> = ichor.replay.encode(s.seed, s.tape, s.log)
+        n = ichor.math.min_u64(bytes.len(), out.len())
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = bytes[i]
+            i += 1u64
+        }
+    }
+    std.hot.box_put<Session>(handle, move s)
+    n.to_u32()
+}
+
+/// Loads a replay file into playback mode. Returns its tick count, or a negative code:
+/// `-1` bad magic/version/short file, `-2` checksum mismatch.
+@export("ic_load")
+pub fn c_load(handle: u64, bytes: [u8]) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -9i32 }
+    let parsed = try { ichor.replay.parse_header(bytes)? }
+    match parsed {
+        .Err(_) => {
+            std.hot.box_put<Session>(handle, move s)
+            return -1i32
+        },
+        .Ok(head) => {
+            let (seed, ticks) = head
+            let tape_parsed = try { ichor.replay.tape_of(bytes)? }
+            let tape: ichor.input.Tape = match tape_parsed {
+                .Ok(v) => v,
+                .Err(_) => {
+                    std.hot.box_put<Session>(handle, move s)
+                    return -2i32
+                },
+            }
+            let a: ichor.arena.Arena = ichor.arena.start(seed)
+            let log: ichor.hash.Log = ichor.hash.Log.new()
+            let s2: Session = Session {
+                arena: a
+                tape: tape
+                log: log
+                pres: ichor.present.Present.new()
+                fb: ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+                seed: seed
+                mode: MODE_PLAYBACK
+                playhead: 0u64
+                play_ticks: ticks
+            }
+            let _ = s
+            std.hot.box_put<Session>(handle, move s2)
+            ticks.to_i32()
+        },
+    }
+}
+
+/// Advances one playback tick from the loaded tape. Returns the new tick, or `-1` at the end.
+@export("ic_play_tick")
+pub fn c_play_tick(handle: u64) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -9i32 }
+    if s.mode != MODE_PLAYBACK || s.playhead >= s.play_ticks {
+        std.hot.box_put<Session>(handle, move s)
+        return -1i32
+    }
+    let bits: u32 = ichor.input.Tape.at(s.tape, s.playhead)
+    ichor.arena.tick(mut s.arena, bits)
+    s.playhead += 1u64
+    ichor.present.Present.sync(mut s.pres, s.arena)
+    let t: i32 = s.playhead.to_i32()
+    std.hot.box_put<Session>(handle, move s)
+    t
+}
+
+/// Rewinds playback and replays `tick` steps forward. Returns the tick reached.
+@export("ic_play_seek")
+pub fn c_play_seek(handle: u64, tick: u32) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return -9i32 }
+    if s.mode != MODE_PLAYBACK {
+        std.hot.box_put<Session>(handle, move s)
+        return -1i32
+    }
+    let target: u64 = ichor.math.min_u64(tick.to_u64(), s.play_ticks)
+    let seed: u64 = s.seed
+    let play_ticks: u64 = s.play_ticks
+    let tape: ichor.input.Tape = s.tape.clone()
+    let a: ichor.arena.Arena = ichor.arena.start(seed)
+    let pres: ichor.present.Present = ichor.present.Present.new()
+    let fb2: ichor.render.Fb = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    let s2: Session = Session {
+        arena: a
+        tape: tape
+        log: ichor.hash.Log.new()
+        pres: pres
+        fb: fb2
+        seed: seed
+        mode: MODE_PLAYBACK
+        playhead: 0u64
+        play_ticks: play_ticks
+    }
+    let _ = s
+    let i: u64 = 0u64
+    while i < target {
+        ichor.arena.tick(mut s2.arena, ichor.input.Tape.at(s2.tape, i))
+        ichor.present.Present.sync(mut s2.pres, s2.arena)
+        s2.playhead += 1u64
+        i += 1u64
+    }
+    let out: i32 = s2.playhead.to_i32()
+    std.hot.box_put<Session>(handle, move s2)
+    out
+}
+
+/// Re-simulates a replay and compares every checkpoint. Returns `-1` when it matches,
+/// otherwise the first diverging tick, and writes a human-readable report into `out`.
+@export("ic_verify")
+pub fn c_verify(bytes: [u8], mut out: [u8]) -> i32 {
+    let result = try { ichor.replay.verify(bytes)? }
+    match result {
+        .Ok(pair) => {
+            let (div, _ticks) = pair
+            let text: str = ichor.replay.Divergence.describe(div)
+            write_str(text, mut out)
+            if ichor.replay.Divergence.found(div) { ichor.replay.Divergence.tick_of(div).to_i32() } else { -1i32 }
+        },
+        .Err(e) => {
+            write_str(ichor.replay.Bad.message(e), mut out)
+            -1i32
+        },
+    }
+}
+
+fn write_str(s: str, mut out: [u8]) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = ichor.math.min_u64(raw.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+}
+
+/// Maps a pointer position in frame pixels to the 256-bucket aim angle for the human.
+@export("ic_aim_at")
+pub fn c_aim_at(handle: u64, frame_x: u32, frame_y: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let cam: ichor.present.Cam = ichor.present.Present.camera(s.pres)
+    let wx: f32 = ichor.present.Cam.world_x(cam, frame_x.to_f32())
+    let wy: f32 = ichor.present.Cam.world_y(cam, frame_y.to_f32())
+    let h: ichor.ecs.Handle = ichor.arena.human_handle(s.arena)
+    let hs: u64 = h.slot.to_u64()
+    let bucket: u32 = 0u32
+    if hs < ichor.arena.slot_count(s.arena) {
+        let v: ichor.arena.EntityView = ichor.arena.view(s.arena, hs)
+        let dx: f32 = wx - v.px.to_f32()
+        let dy: f32 = wy - v.py.to_f32()
+        let len: f32 = ichor.render.maxf(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+        let ax: i32 = (dx / len * 65536.0).to_i32()
+        let ay: i32 = (dy / len * 65536.0).to_i32()
+        bucket = ichor.arena.bucket_for_aim(ax, ay).to_u32()
+    }
+    std.hot.box_put<Session>(handle, move s)
+    bucket
+}
+
+/// Writes the 64-character hex of the current canonical state hash into `out`.
+@export("ic_hash")
+pub fn c_hash(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let hex: str = ichor.hash.hex32(ichor.hash.world(s.arena))
+    let raw: Vec<u8> = std.bytes.of_str(hex)
+    let n: u64 = ichor.math.min_u64(raw.len(), out.len())
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    std.hot.box_put<Session>(handle, move s)
+    n.to_u32()
+}

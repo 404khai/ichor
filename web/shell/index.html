@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ichor — Gridlock</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --ink: #dbe6ff;
+    --dim: #7f8db3;
+    --line: #1d2740;
+    --glow: #5fd8ff;
+  }
+  * { box-sizing: border-box }
+  html, body { height: 100% }
+  body {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 20%, #101a30 0%, #05070f 70%);
+    color: var(--ink);
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.02em;
+  }
+  .shell { width: min(96vw, 1080px); display: grid; gap: 12px }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px }
+  .brand { font-size: 15px; letter-spacing: 0.35em; text-transform: uppercase }
+  .brand b { color: var(--glow); font-weight: 600 }
+  .meta { color: var(--dim); font-size: 11px; text-align: right }
+  .stage {
+    position: relative;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px #0b1120, 0 18px 60px -20px #2b7bff44;
+    background: #05070f;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    image-rendering: pixelated;
+    cursor: crosshair;
+  }
+  .hud { position: absolute; inset: 0; pointer-events: none; padding: 10px 12px; display: grid; grid-template-rows: auto 1fr auto }
+  .scores { display: flex; gap: 14px; justify-content: center; font-size: 11px; text-shadow: 0 0 8px #000 }
+  .scores span { display: inline-flex; gap: 6px; align-items: center; color: #c9d6f5 }
+  .scores i { width: 7px; height: 7px; border-radius: 50%; display: inline-block }
+  .scores b { font-weight: 600; font-variant-numeric: tabular-nums }
+  .bottom { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px }
+  .vitals { display: grid; gap: 5px; width: 210px }
+  .bar { height: 8px; border-radius: 2px; background: #0d1526; border: 1px solid #22304f; overflow: hidden }
+  .bar > div { height: 100%; width: 100%; background: linear-gradient(90deg, #58ffb0, #b6ff7a); transition: width 80ms linear }
+  .bar.low > div { background: linear-gradient(90deg, #ff8a8a, #ffb15c) }
+  .chips { display: flex; gap: 6px; font-size: 10px; color: var(--dim) }
+  .chip { border: 1px solid #22304f; border-radius: 4px; padding: 1px 6px; background: #0b1322 }
+  .chip.on { color: #c9f7ff; border-color: #2f6f8f; box-shadow: 0 0 10px -2px #5fd8ff88 }
+  .chip.cool { opacity: 0.45 }
+  .right { text-align: right; font-size: 11px; color: var(--dim); display: grid; gap: 4px; justify-items: end }
+  .weapon { color: var(--glow); letter-spacing: 0.18em }
+  .toast {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    background: #070d1aee; border: 1px solid #2b3d63; border-radius: 8px;
+    padding: 10px 16px; font-size: 12px; color: #cfe0ff; pointer-events: none;
+    opacity: 0; transition: opacity 160ms ease;
+  }
+  .toast.show { opacity: 1 }
+  .foot { display: flex; flex-wrap: wrap; gap: 10px 18px; color: var(--dim); font-size: 11px; align-items: center; justify-content: space-between }
+  kbd { border: 1px solid #2a3752; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; color: #d7e3ff; background: #0c1424; font: inherit; font-size: 11px }
+  a { color: #8fb8ff; text-decoration: none }
+  a:hover { text-decoration: underline }
+  #error { color: #ff9d9d; white-space: pre-wrap; font-size: 12px }
+</style>
+<div class="shell">
+  <div class="top">
+    <div class="brand"><b>Ichor</b> · Gridlock</div>
+    <div class="meta" id="meta">booting simulation…</div>
+  </div>
+  <div class="stage">
+    <canvas id="screen" width="480" height="270"></canvas>
+    <div class="hud">
+      <div class="scores" id="scores"></div>
+      <div></div>
+      <div class="bottom">
+        <div class="vitals">
+          <div class="bar" id="hpbar"><div id="hpfill"></div></div>
+          <div class="chips" id="chips"></div>
+        </div>
+        <div class="right">
+          <div class="weapon" id="weapon">PULSE</div>
+          <div id="ammo">— ammo</div>
+          <div id="hash">—</div>
+        </div>
+      </div>
+    </div>
+    <div class="toast" id="toast"></div>
+  </div>
+  <div class="foot">
+    <div>
+      <kbd>WASD</kbd> move · <kbd>mouse</kbd> aim · <kbd>LMB</kbd>/<kbd>J</kbd> fire ·
+      <kbd>Shift</kbd> dash · <kbd>Space</kbd> shield · <kbd>Q</kbd> swap weapon ·
+      <kbd>R</kbd> restart · <kbd>P</kbd> save replay
+    </div>
+    <div><a href="replay.html">replay viewer</a> · <span id="stats">—</span></div>
+  </div>
+  <div id="error" hidden></div>
+</div>
+<script type="module">
+import { loadIchor, packInput, dirFromAxes, WEAPONS, TEAM_NAMES, TEAM_CSS, FB_W, FB_H, TICK_HZ } from './ichor.js'
+
+const canvas = document.getElementById('screen')
+const ctx = canvas.getContext('2d', { alpha: false })
+const image = ctx.createImageData(FB_W, FB_H)
+const toastEl = document.getElementById('toast')
+const errorEl = document.getElementById('error')
+
+const seedFromUrl = Number(new URLSearchParams(location.search).get('seed'))
+let seed = Number.isFinite(seedFromUrl) && seedFromUrl > 0 ? seedFromUrl : (Date.now() % 0x7fffffff) + 1
+
+function toast(text, ms = 1600) {
+  toastEl.textContent = text
+  toastEl.classList.add('show')
+  clearTimeout(toast.timer)
+  toast.timer = setTimeout(() => toastEl.classList.remove('show'), ms)
+}
+
+const keys = new Set()
+const pointer = { x: FB_W / 2, y: FB_H / 2, fire: false }
+
+canvas.addEventListener('pointermove', (ev) => {
+  const rect = canvas.getBoundingClientRect()
+  pointer.x = ((ev.clientX - rect.left) / rect.width) * FB_W
+  pointer.y = ((ev.clientY - rect.top) / rect.height) * FB_H
+})
+canvas.addEventListener('pointerdown', (ev) => {
+  canvas.setPointerCapture(ev.pointerId)
+  if (ev.button === 0) pointer.fire = true
+  if (ev.button === 2) keys.add('dash')
+})
+canvas.addEventListener('pointerup', (ev) => {
+  if (ev.button === 0) pointer.fire = false
+  if (ev.button === 2) keys.delete('dash')
+})
+canvas.addEventListener('contextmenu', (ev) => ev.preventDefault())
+window.addEventListener('keydown', (ev) => {
+  const k = ev.key.toLowerCase()
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) ev.preventDefault()
+  keys.add(k === ' ' ? 'space' : k)
+  if (k === 'shift') keys.add('dash')
+})
+window.addEventListener('keyup', (ev) => {
+  const k = ev.key.toLowerCase()
+  keys.delete(k === ' ' ? 'space' : k)
+  if (k === 'shift') keys.delete('dash')
+})
+window.addEventListener('blur', () => { keys.clear(); pointer.fire = false })
+
+function axes() {
+  let x = 0
+  let y = 0
+  if (keys.has('a') || keys.has('arrowleft')) x -= 1
+  if (keys.has('d') || keys.has('arrowright')) x += 1
+  if (keys.has('w') || keys.has('arrowup')) y -= 1
+  if (keys.has('s') || keys.has('arrowdown')) y += 1
+  return [x, y]
+}
+
+async function boot() {
+  const ichor = await loadIchor('ichor.wasm')
+  ichor.open(seed)
+
+  const scoreEl = document.getElementById('scores')
+  const hpFill = document.getElementById('hpfill')
+  const hpBar = document.getElementById('hpbar')
+  const chips = document.getElementById('chips')
+  const weaponEl = document.getElementById('weapon')
+  const ammoEl = document.getElementById('ammo')
+  const hashEl = document.getElementById('hash')
+  const metaEl = document.getElementById('meta')
+  const statsEl = document.getElementById('stats')
+
+  scoreEl.innerHTML = TEAM_NAMES.map(
+    (name, i) => `<span><i style="background:${TEAM_CSS[i]}"></i>${name} <b id="s${i}">0</b></span>`,
+  ).join('')
+  const scoreCells = TEAM_NAMES.map((_, i) => document.getElementById(`s${i}`))
+
+  metaEl.textContent = `seed ${seed} · ${TICK_HZ} Hz sim · engine v${ichor.version}`
+
+  let accumulator = 0
+  let last = performance.now()
+  let frames = 0
+  let fps = 0
+  let fpsAt = last
+  let lastHash = ''
+  let swapLatch = false
+
+  document.getElementById('chips').innerHTML =
+    '<span class="chip" id="chip-dash">DASH</span>' +
+    '<span class="chip" id="chip-shield">SHIELD</span>' +
+    '<span class="chip" id="chip-r" hidden>RESPAWN</span>'
+  const chipDash = document.getElementById('chip-dash')
+  const chipShield = document.getElementById('chip-shield')
+
+  function restart() {
+    seed = (Date.now() % 0x7fffffff) + 1
+    ichor.reset(seed)
+    history.replaceState(null, '', `?seed=${seed}`)
+    metaEl.textContent = `seed ${seed} · ${TICK_HZ} Hz sim · engine v${ichor.version}`
+    toast('new match')
+  }
+
+  function saveReplay() {
+    const bytes = ichor.replayBytes()
+    if (!bytes) { toast('nothing recorded yet'); return }
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `ichor-${seed}-${ichor.hud().tick}.ichor`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 4000)
+    toast(`replay saved · ${bytes.length} bytes`)
+  }
+
+  window.addEventListener('keydown', (ev) => {
+    const k = ev.key.toLowerCase()
+    if (k === 'r') restart()
+    if (k === 'p') saveReplay()
+  })
+
+  function frame(now) {
+    // rAF timestamps can precede the `performance.now()` captured at boot, so never let the
+    // clock run backward into the accumulator.
+    const dt = Math.max(0, Math.min(0.25, (now - last) / 1000))
+    last = now
+    accumulator += dt
+    const step = 1 / TICK_HZ
+    let guard = 0
+    while (accumulator >= step && guard < 6) {
+      const [ax, ay] = axes()
+      const bucket = ichor.aimAt(pointer.x, pointer.y)
+      const swap = keys.has('q')
+      const bits = packInput(
+        dirFromAxes(ax, ay),
+        bucket,
+        pointer.fire || keys.has('j') || keys.has('enter'),
+        keys.has('dash'),
+        keys.has('space'),
+        swap && !swapLatch,
+      )
+      swapLatch = swap
+      ichor.tick(bits)
+      accumulator -= step
+      guard += 1
+    }
+    const pixels = ichor.render(Math.min(1, accumulator / step))
+    image.data.set(pixels)
+    ctx.putImageData(image, 0, 0)
+
+    const hud = ichor.hud()
+    hud.scores.forEach((v, i) => { scoreCells[i].textContent = v })
+    const frac = Math.max(0, Math.min(1, hud.hp / 100))
+    hpFill.style.width = `${(frac * 100).toFixed(1)}%`
+    hpBar.classList.toggle('low', frac < 0.35)
+    weaponEl.textContent = WEAPONS[hud.weapon] ?? '—'
+    ammoEl.textContent = hud.weapon === 0 ? '∞ ammo' : `${hud.ammo} rounds`
+    chipDash.classList.toggle('cool', hud.dash > 0)
+    chipShield.classList.toggle('cool', hud.shield <= 0)
+    chipShield.classList.toggle('on', hud.shield > 0)
+    const hashText = `tick ${hud.tick} · ${hud.entities} ents`
+    if (hashText !== lastHash) { hashEl.textContent = hashText; lastHash = hashText }
+
+    frames += 1
+    if (now - fpsAt >= 500) {
+      fps = Math.round((frames * 1000) / (now - fpsAt))
+      frames = 0
+      fpsAt = now
+      statsEl.textContent = `${fps} fps`
+    }
+    requestAnimationFrame(frame)
+  }
+  requestAnimationFrame(frame)
+}
+
+boot().catch((err) => {
+  errorEl.hidden = false
+  errorEl.textContent = `Ichor failed to start: ${err.message}`
+  console.error(err)
+})
+</script>
+</html>

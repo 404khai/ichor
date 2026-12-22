@@ -1,0 +1,53 @@
+namespace ichor.render_tests
+
+/// Golden frame: pins the artwork as well as the sim. A change to the rasteriser, palette or
+/// camera shows up here, which is the intended alarm, not a flake.
+test "golden frame at tick 240" {
+    let seed: u64 = 31u64
+    let tape = ichor.input.scripted(seed, 240u64)
+    let a = ichor.arena.start(seed)
+    let pres = ichor.present.Present.new()
+    let t: u64 = 0u64
+    while t < 240u64 {
+        ichor.arena.tick(mut a, ichor.input.Tape.at(tape, t))
+        ichor.present.Present.sync(mut pres, a)
+        t += 1u64
+    }
+    let fb = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    ichor.present.draw(mut fb, mut pres, a, 1.0)
+    assert ichor.render.Fb.byte_len(fb) == 480u64 * 270u64 * 4u64
+    assert ichor.render.Fb.hash(fb) == GOLDEN_FRAME
+}
+
+/// The renderer must be stable frame to frame: drawing the same state twice is identical.
+test "repeated draws are identical" {
+    let seed: u64 = 31u64
+    let a = ichor.arena.start(seed)
+    let pres = ichor.present.Present.new()
+    ichor.present.Present.sync(mut pres, a)
+    let f1 = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    ichor.present.draw(mut f1, mut pres, a, 0.5)
+    let h1: [u8; 32] = ichor.render.Fb.hash(f1)
+    let f2 = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    ichor.present.draw(mut f2, mut pres, a, 0.5)
+    let h2: [u8; 32] = ichor.render.Fb.hash(f2)
+    assert ichor.hash.hex32(h1) == ichor.hash.hex32(h2)
+}
+
+/// Drawing before the first tick must not trap: hosts may render an opening frame.
+test "draw works before any tick" {
+    let a = ichor.arena.start(9u64)
+    let pres = ichor.present.Present.new()
+    let fb = ichor.render.Fb.new(ichor.render.FB_W, ichor.render.FB_H)
+    ichor.present.draw(mut fb, mut pres, a, 0.0)
+    assert ichor.render.Fb.hash(fb).len() == 32u64
+}
+
+/// BLAKE3 of the 480x270 RGBA frame rendered from the scripted seed-31 match at tick 240.
+/// Update only when the art changes on purpose.
+const GOLDEN_FRAME: [u8; 32] = [
+    0xcdu8, 0xeeu8, 0x0cu8, 0x3au8, 0x67u8, 0xc1u8, 0x25u8, 0x2eu8,
+    0x7du8, 0x12u8, 0x98u8, 0xb2u8, 0x94u8, 0x72u8, 0x97u8, 0xf4u8,
+    0x0fu8, 0xe4u8, 0x92u8, 0x22u8, 0x7cu8, 0x35u8, 0xbau8, 0x5au8,
+    0x74u8, 0x43u8, 0xf8u8, 0xdbu8, 0xefu8, 0xeeu8, 0x7bu8, 0x10u8,
+]

@@ -1,0 +1,162 @@
+/// Canonical state hashing: BLAKE3 over [[ichor.arena.serialise_world]] every `HASH_INTERVAL`
+/// ticks, plus the per-component and per-entity digests that let a mismatch name its cause.
+///
+/// The world hash is the contract: same seed + same tape => same `[u8; 32]` sequence, on
+/// native and in a browser tab. The component and entity digests are diagnostics layered on
+/// top of that same canonical serialisation, so they cannot drift from it.
+namespace ichor.hash
+
+/// Checkpoint cadence: one checkpoint every 16 ticks (about 0.27 s at 60 Hz).
+pub const HASH_INTERVAL: u64 = 16u64
+
+@derive(Copy, Eq)
+pub struct EntityDigest {
+    handle: u32
+    digest: u32
+}
+
+pub struct Checkpoint {
+    tick: u64
+    world: [u8; 32]
+    comps: [u64; 8]
+    ents: Vec<EntityDigest>
+}
+
+pub struct Log {
+    cps: Vec<Checkpoint>
+}
+
+pub fn world(a: ichor.arena.Arena) -> [u8; 32] {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    ichor.arena.serialise_world(a, mut b)
+    std.hash.blake3(b.view_of())
+}
+
+pub fn world_hex(a: ichor.arena.Arena) -> str {
+    hex32(world(a))
+}
+
+pub fn comp(a: ichor.arena.Arena, g: u64) -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    ichor.arena.serialise_component(a, g, mut b)
+    let h: [u8; 32] = std.hash.blake3(b.view_of())
+    u64_at(h, 0u64)
+}
+
+pub fn entity(a: ichor.arena.Arena, i: u64) -> u32 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    ichor.arena.serialise_entity(a, i, mut b)
+    let h: [u8; 32] = std.hash.blake3(b.view_of())
+    u32_at(h, 0u64)
+}
+
+pub fn checkpoint(a: ichor.arena.Arena) -> Checkpoint {
+    let comps: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let g: u64 = 0u64
+    while g < ichor.arena.COMP_COUNT {
+        comps[g] = comp(a, g)
+        g += 1u64
+    }
+    let ents: Vec<EntityDigest> = []
+    let slots: Vec<u32> = ichor.arena.live_slots(a)
+    let k: u64 = 0u64
+    while k < slots.len() {
+        let i: u64 = slots[k].to_u64()
+        ents.push(EntityDigest {
+            handle: i.to_u32() ^ (ichor.arena.slot_gen(a, i) << 16),
+            digest: entity(a, i),
+        })
+        k += 1u64
+    }
+    Checkpoint { tick: ichor.arena.tick_of(a), world: world(a), comps: comps, ents: ents }
+}
+
+pub fn Log.new() -> Log {
+    Log { cps: Vec.with_capacity<Checkpoint>(256u64) }
+}
+
+pub fn Log.record(mut l: Log, a: ichor.arena.Arena) {
+    l.cps.push(checkpoint(a))
+}
+
+pub fn Log.len(l: Log) -> u64 {
+    l.cps.len()
+}
+
+pub fn Log.at(l: Log, i: u64) -> view Checkpoint {
+    l.cps[i]
+}
+
+pub fn Checkpoint.tick_of(c: view Checkpoint) -> u64 {
+    c.tick
+}
+
+pub fn Checkpoint.world_hash(c: view Checkpoint) -> [u8; 32] {
+    c.world
+}
+
+pub fn Checkpoint.comp_digest(c: view Checkpoint, g: u64) -> u64 {
+    c.comps[g]
+}
+
+pub fn Checkpoint.ent_count(c: view Checkpoint) -> u64 {
+    c.ents.len()
+}
+
+pub fn Checkpoint.ent_at(c: view Checkpoint, k: u64) -> EntityDigest {
+    c.ents[k]
+}
+
+pub fn hex32(h: [u8; 32]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        push_hex_byte(mut b, h[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn hex8(v: u64) -> str {
+    let h: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        h[i] = ((v >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let k: u64 = 0u64
+    while k < 8u64 {
+        push_hex_byte(mut b, h[k])
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn push_hex_byte(mut s: std.bytes.Bytes, b: u8) {
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let hi: u8 = digits[(b >> 4).to_u64()]
+    let lo: u8 = digits[(b & 0x0fu8).to_u64()]
+    s.push_byte(hi)
+    s.push_byte(lo)
+}
+
+pub fn u64_at(h: [u8; 32], off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v |= h[off + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    v
+}
+
+pub fn u32_at(h: [u8; 32], off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v |= h[off + i].to_u32() << (i * 8u64).to_u32()
+        i += 1u64
+    }
+    v
+}

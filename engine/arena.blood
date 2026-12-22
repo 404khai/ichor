@@ -1,0 +1,570 @@
+/// Game state for Ichor's shipped game, `Gridlock`: a four-way arena duel on a fixed grid.
+///
+/// Storage is columnar over a generational slot arena ([[ichor.ecs.Slots]]): every component
+/// is a separate dense `Vec` indexed by slot, so a tick walks slot order and never touches a
+/// hash map. All simulation values are integers in sub-units of a cell
+/// ([[ichor.math.SUB]]); nothing here reads a clock, a file, or an OS service.
+namespace ichor.arena
+
+pub const W_CELLS: i32 = 48
+pub const H_CELLS: i32 = 27
+pub const W_SUB: i32 = W_CELLS * ichor.math.SUB
+pub const H_SUB: i32 = H_CELLS * ichor.math.SUB
+
+pub const KIND_EMPTY: u8 = 0u8
+pub const KIND_PLAYER: u8 = 1u8
+pub const KIND_BULLET: u8 = 2u8
+pub const KIND_PICKUP: u8 = 3u8
+
+pub const PLAYER_R: i32 = 420
+pub const BULLET_R: i32 = 110
+pub const PICKUP_R: i32 = 300
+
+pub const MAX_SPEED: i32 = 300
+pub const ACCEL: i32 = 96
+pub const ACCEL_DIAG: i32 = 68
+pub const FRICTION_SHIFT: i32 = 3
+pub const DASH_SPEED: i32 = 1010
+pub const DASH_TICKS: i32 = 7
+
+pub const WEAPON_PULSE: u8 = 0u8
+pub const WEAPON_SCATTER: u8 = 1u8
+pub const WEAPON_LANCE: u8 = 2u8
+pub const WEAPON_COUNT: u8 = 3u8
+
+pub const PLAYER_HP: i32 = 100
+pub const RESPAWN_TICKS: i32 = 90
+pub const SHIELD_TICKS: i32 = 96
+pub const SHIELD_COOLDOWN: i32 = 300
+pub const DASH_COOLDOWN: i32 = 84
+
+/// Wall rectangles in cells: `[x, y, w, h]`.
+pub const WALLS: [[i32; 4]; 8] = [
+    [21, 12, 6, 3],
+    [10, 6, 4, 2],
+    [34, 6, 4, 2],
+    [10, 19, 4, 2],
+    [34, 19, 4, 2],
+    [23, 3, 2, 5],
+    [23, 19, 2, 5],
+    [16, 13, 2, 1],
+]
+
+pub const SPAWNS: [[i32; 2]; 4] = [[4, 4], [44, 4], [4, 23], [44, 23]]
+
+pub const MAX_ENTITIES: u64 = 512u64
+
+pub struct Arena {
+    slots: ichor.ecs.Slots
+    kind: Vec<u8>
+    team: Vec<u8>
+    px: Vec<i32>
+    py: Vec<i32>
+    vx: Vec<i32>
+    vy: Vec<i32>
+    aimx: Vec<i32>
+    aimy: Vec<i32>
+    hp: Vec<i32>
+    shield: Vec<i32>
+    weapon: Vec<u8>
+    cooldown: Vec<i32>
+    ammo: Vec<i32>
+    ai_state: Vec<u8>
+    ai_timer: Vec<i32>
+    ai_strafe: Vec<i32>
+    target: Vec<u32>
+    target_gen: Vec<u32>
+    dash_cd: Vec<i32>
+    dash_t: Vec<i32>
+    shield_cd: Vec<i32>
+    prev_swap: Vec<u8>
+    ttl: Vec<i32>
+    owner: Vec<u32>
+    owner_gen: Vec<u32>
+    dmg: Vec<i32>
+    respawn: Vec<i32>
+    pickup_kind: Vec<u8>
+    scores: Vec<i32>
+    rng: u64
+    tick: u64
+    seq: u32
+    human: ichor.ecs.Handle
+    pickup_timer: i32
+    shots_fired: u32
+    hits: u32
+}
+
+pub fn Arena.new(seed: u64) -> Arena {
+    Arena {
+        slots: ichor.ecs.Slots.new()
+        kind: []
+        team: []
+        px: []
+        py: []
+        vx: []
+        vy: []
+        aimx: []
+        aimy: []
+        hp: []
+        shield: []
+        weapon: []
+        cooldown: []
+        ammo: []
+        ai_state: []
+        ai_timer: []
+        ai_strafe: []
+        target: []
+        target_gen: []
+        dash_cd: []
+        dash_t: []
+        shield_cd: []
+        prev_swap: []
+        ttl: []
+        owner: []
+        owner_gen: []
+        dmg: []
+        respawn: []
+        pickup_kind: []
+        scores: []
+        rng: seed
+        tick: 0u64
+        seq: 0u32
+        human: ichor.ecs.NIL
+        pickup_timer: 120
+        shots_fired: 0u32
+        hits: 0u32
+    }
+}
+
+// ---- column plumbing -------------------------------------------------------------------
+
+priv fn grow_columns(mut a: Arena) {
+    let n: u64 = ichor.ecs.Slots.capacity(a.slots)
+    while a.kind.len() < n {
+        a.kind.push(KIND_EMPTY)
+        a.team.push(0u8)
+        a.px.push(0)
+        a.py.push(0)
+        a.vx.push(0)
+        a.vy.push(0)
+        a.aimx.push(65536)
+        a.aimy.push(0)
+        a.hp.push(0)
+        a.shield.push(0)
+        a.weapon.push(WEAPON_PULSE)
+        a.cooldown.push(0)
+        a.ammo.push(0)
+        a.ai_state.push(0u8)
+        a.ai_timer.push(0)
+        a.ai_strafe.push(1)
+        a.target.push(0u32)
+        a.target_gen.push(0u32)
+        a.dash_cd.push(0)
+        a.dash_t.push(0)
+        a.shield_cd.push(0)
+        a.prev_swap.push(0u8)
+        a.ttl.push(0)
+        a.owner.push(0u32)
+        a.owner_gen.push(0u32)
+        a.dmg.push(0)
+        a.respawn.push(0)
+        a.pickup_kind.push(0u8)
+        a.scores.push(0)
+    }
+}
+
+pub fn entity_count(a: Arena) -> u64 {
+    ichor.ecs.Slots.len(a.slots)
+}
+
+pub fn slot_count(a: Arena) -> u64 {
+    a.kind.len()
+}
+
+pub fn tick_of(a: Arena) -> u64 {
+    a.tick
+}
+
+pub fn human_handle(a: Arena) -> ichor.ecs.Handle {
+    a.human
+}
+
+fn handle_at(a: Arena, i: u64) -> ichor.ecs.Handle {
+    ichor.ecs.Handle { slot: i.to_u32(), gen: ichor.ecs.Slots.gen_at(a.slots, i) }
+}
+
+pub fn is_live(a: Arena, i: u64) -> bool {
+    ichor.ecs.Slots.alive_at(a.slots, i)
+}
+
+pub fn is_player_alive(a: Arena, i: u64) -> bool {
+    a.kind[i] == KIND_PLAYER && a.hp[i] > 0
+}
+
+pub fn position(a: Arena, i: u64) -> (i32, i32) {
+    (a.px[i], a.py[i])
+}
+
+pub fn velocity(a: Arena, i: u64) -> (i32, i32) {
+    (a.vx[i], a.vy[i])
+}
+
+pub fn aim(a: Arena, i: u64) -> (i32, i32) {
+    (a.aimx[i], a.aimy[i])
+}
+
+pub fn health(a: Arena, i: u64) -> i32 {
+    a.hp[i]
+}
+
+pub fn shield_of(a: Arena, i: u64) -> i32 {
+    a.shield[i]
+}
+
+pub fn weapon_of(a: Arena, i: u64) -> u8 {
+    a.weapon[i]
+}
+
+pub fn ammo_of(a: Arena, i: u64) -> i32 {
+    a.ammo[i]
+}
+
+pub fn cooldown_of(a: Arena, i: u64) -> i32 {
+    a.cooldown[i]
+}
+
+pub fn dash_ready(a: Arena, i: u64) -> i32 {
+    a.dash_cd[i]
+}
+
+pub fn shield_ready(a: Arena, i: u64) -> i32 {
+    a.shield[i]
+}
+
+pub fn respawn_of(a: Arena, i: u64) -> i32 {
+    a.respawn[i]
+}
+
+pub fn team_of(a: Arena, i: u64) -> u8 {
+    a.team[i]
+}
+
+pub fn kind_of(a: Arena, i: u64) -> u8 {
+    a.kind[i]
+}
+
+pub fn score(a: Arena, i: u64) -> i32 {
+    if i >= a.scores.len() { return 0 }
+    a.scores[i]
+}
+
+pub fn shots(a: Arena) -> u32 {
+    a.shots_fired
+}
+
+pub fn hit_count(a: Arena) -> u32 {
+    a.hits
+}
+
+pub fn pickup_countdown(a: Arena) -> i32 {
+    a.pickup_timer
+}
+
+pub fn pickup_kind_of(a: Arena, i: u64) -> u8 {
+    a.pickup_kind[i]
+}
+
+pub fn owner_of(a: Arena, i: u64) -> u64 {
+    ichor.ecs.Handle { slot: a.owner[i], gen: a.owner_gen[i] }.pack()
+}
+
+pub fn bullet_damage(a: Arena, i: u64) -> i32 {
+    a.dmg[i]
+}
+
+pub fn alive_player_slots(a: Arena) -> u64 {
+    a.kind.len()
+}
+
+/// Spawns one entity shell in a free slot and returns its slot index.
+priv fn spawn_slot(mut a: Arena) -> u64 {
+    let h: ichor.ecs.Handle = ichor.ecs.Slots.alloc(mut a.slots)
+    grow_columns(mut a)
+    h.slot.to_u64()
+}
+
+pub fn kill_slot(mut a: Arena, i: u64) {
+    let h: ichor.ecs.Handle = handle_at(a, i)
+    let _ = ichor.ecs.Slots.kill(mut a.slots, h)
+    a.kind[i] = KIND_EMPTY
+}
+
+// ---- geometry --------------------------------------------------------------------------
+
+pub fn wall_rect(k: u64) -> (i32, i32, i32, i32) {
+    let w: [i32; 4] = WALLS[k]
+    (w[0] * ichor.math.SUB, w[1] * ichor.math.SUB, w[2] * ichor.math.SUB, w[3] * ichor.math.SUB)
+}
+
+pub fn wall_count() -> u64 {
+    WALLS.len()
+}
+
+pub fn point_in_wall(x: i32, y: i32) -> bool {
+    let k: u64 = 0u64
+    while k < wall_count() {
+        let (wx, wy, ww, wh) = wall_rect(k)
+        if x >= wx && x < wx + ww && y >= wy && y < wy + wh { return true }
+        k += 1u64
+    }
+    false
+}
+
+/// Circle-versus-walls test: true when a circle of radius `r` overlaps any wall.
+pub fn circle_hits_wall(x: i32, y: i32, r: i32) -> bool {
+    let k: u64 = 0u64
+    while k < wall_count() {
+        let (wx, wy, ww, wh) = wall_rect(k)
+        let cx: i32 = ichor.math.clamp(x, wx, wx + ww)
+        let cy: i32 = ichor.math.clamp(y, wy, wy + wh)
+        if ichor.math.dist2(x - cx, y - cy) <= r.to_i64() * r.to_i64() { return true }
+        k += 1u64
+    }
+    false
+}
+
+/// Segment-versus-walls test at `step` granularity: used by bullets and bot line of sight.
+pub fn segment_hits_wall(x0: i32, y0: i32, x1: i32, y1: i32, step: i32) -> bool {
+    let dx: i32 = x1 - x0
+    let dy: i32 = y1 - y0
+    let n: i32 = ichor.math.max(ichor.math.abs(dx), ichor.math.abs(dy)) / step + 1
+    let i: i32 = 0
+    while i <= n {
+        let x: i32 = x0 + dx * i / n
+        let y: i32 = y0 + dy * i / n
+        if point_in_wall(x, y) { return true }
+        i += 1
+    }
+    false
+}
+
+// ---- canonical serialisation -----------------------------------------------------------
+//
+// Everything that a tick can change is written here in one fixed order, so the state hash
+// covers the whole simulation and nothing else. Component groups exist so a divergence can
+// be attributed to a named slice of the state instead of only "something differs".
+//
+// 0 pos · 1 velocity · 2 health/respawn · 3 weapon · 4 ai · 5 role/aim · 6 world globals ·
+// 7 slot liveness and generations.
+
+pub const COMP_COUNT: u64 = 8u64
+
+pub const COMP_NAMES: [str; 8] = [
+    "position", "velocity", "health", "weapon", "ai", "role", "world", "slots",
+]
+
+pub fn comp_name(g: u64) -> str {
+    if g >= COMP_COUNT { return "unknown" }
+    COMP_NAMES[g]
+}
+
+priv fn push_entity_record(a: Arena, i: u64, mut b: std.bytes.Bytes) {
+    b.push_u32_le(i.to_u32())
+    b.push_u32_le(ichor.ecs.Slots.gen_at(a.slots, i))
+    b.push_byte(a.kind[i])
+    b.push_byte(a.team[i])
+    b.push_u32_le(a.px[i].to_u32())
+    b.push_u32_le(a.py[i].to_u32())
+    b.push_u32_le(a.vx[i].to_u32())
+    b.push_u32_le(a.vy[i].to_u32())
+    b.push_u32_le(a.aimx[i].to_u32())
+    b.push_u32_le(a.aimy[i].to_u32())
+    b.push_u32_le(a.hp[i].to_u32())
+    b.push_u32_le(a.shield[i].to_u32())
+    b.push_u32_le(a.shield_cd[i].to_u32())
+    b.push_byte(a.weapon[i])
+    b.push_u32_le(a.cooldown[i].to_u32())
+    b.push_u32_le(a.ammo[i].to_u32())
+    b.push_byte(a.ai_state[i])
+    b.push_u32_le(a.ai_timer[i].to_u32())
+    b.push_u32_le(a.ai_strafe[i].to_u32())
+    b.push_u32_le(a.target[i])
+    b.push_u32_le(a.target_gen[i])
+    b.push_u32_le(a.dash_cd[i].to_u32())
+    b.push_u32_le(a.dash_t[i].to_u32())
+    b.push_u32_le(a.ttl[i].to_u32())
+    b.push_u32_le(a.owner[i])
+    b.push_u32_le(a.owner_gen[i])
+    b.push_u32_le(a.dmg[i].to_u32())
+    b.push_u32_le(a.respawn[i].to_u32())
+    b.push_byte(a.pickup_kind[i])
+    b.push_byte(a.prev_swap[i])
+}
+
+priv fn push_live_prefix(a: Arena, mut b: std.bytes.Bytes) {
+    b.push_u32_le(ichor.ecs.Slots.len(a.slots).to_u32())
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if ichor.ecs.Slots.alive_at(a.slots, i) {
+            b.push_u32_le(i.to_u32())
+            b.push_u32_le(ichor.ecs.Slots.gen_at(a.slots, i))
+        }
+        i += 1u64
+    }
+}
+
+/// Serialises the full canonical state, including the world clock and RNG.
+pub fn serialise_world(a: Arena, mut b: std.bytes.Bytes) {
+    b.push_u32_le(1u32)
+    b.push_u64_le(a.tick)
+    b.push_u64_le(a.rng)
+    b.push_u32_le(a.seq)
+    b.push_u32_le(a.pickup_timer.to_u32())
+    b.push_u32_le(a.shots_fired)
+    b.push_u32_le(a.hits)
+    b.push_u32_le(a.human.slot)
+    b.push_u32_le(a.human.gen)
+    let s: u64 = 0u64
+    while s < a.scores.len() {
+        b.push_u32_le(a.scores[s].to_u32())
+        s += 1u64
+    }
+    push_live_prefix(a, mut b)
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if ichor.ecs.Slots.alive_at(a.slots, i) {
+            push_entity_record(a, i, mut b)
+        }
+        i += 1u64
+    }
+}
+
+/// Serialises one component group across every live slot, in slot order.
+pub fn serialise_component(a: Arena, g: u64, mut b: std.bytes.Bytes) {
+    if g == 6u64 {
+        b.push_u64_le(a.tick)
+        b.push_u64_le(a.rng)
+        b.push_u32_le(a.seq)
+        b.push_u32_le(a.pickup_timer.to_u32())
+        b.push_u32_le(a.shots_fired)
+        b.push_u32_le(a.hits)
+        let s: u64 = 0u64
+        while s < a.scores.len() {
+            b.push_u32_le(a.scores[s].to_u32())
+            s += 1u64
+        }
+        return
+    }
+    if g == 7u64 {
+        push_live_prefix(a, mut b)
+        return
+    }
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if ichor.ecs.Slots.alive_at(a.slots, i) {
+            b.push_u32_le(i.to_u32())
+            b.push_u32_le(ichor.ecs.Slots.gen_at(a.slots, i))
+            if g == 0u64 {
+                b.push_u32_le(a.px[i].to_u32())
+                b.push_u32_le(a.py[i].to_u32())
+            } else if g == 1u64 {
+                b.push_u32_le(a.vx[i].to_u32())
+                b.push_u32_le(a.vy[i].to_u32())
+            } else if g == 2u64 {
+                b.push_u32_le(a.hp[i].to_u32())
+                b.push_u32_le(a.shield[i].to_u32())
+                b.push_u32_le(a.shield_cd[i].to_u32())
+                b.push_u32_le(a.respawn[i].to_u32())
+            } else if g == 3u64 {
+                b.push_byte(a.weapon[i])
+                b.push_u32_le(a.cooldown[i].to_u32())
+                b.push_u32_le(a.ammo[i].to_u32())
+                b.push_u32_le(a.ttl[i].to_u32())
+                b.push_u32_le(a.dmg[i].to_u32())
+            } else if g == 4u64 {
+                b.push_byte(a.ai_state[i])
+                b.push_u32_le(a.ai_timer[i].to_u32())
+                b.push_u32_le(a.ai_strafe[i].to_u32())
+                b.push_u32_le(a.target[i])
+                b.push_u32_le(a.target_gen[i])
+            } else {
+                b.push_byte(a.kind[i])
+                b.push_byte(a.team[i])
+                b.push_u32_le(a.aimx[i].to_u32())
+                b.push_u32_le(a.aimy[i].to_u32())
+                b.push_u32_le(a.dash_cd[i].to_u32())
+                b.push_u32_le(a.dash_t[i].to_u32())
+                b.push_u32_le(a.owner[i])
+                b.push_u32_le(a.owner_gen[i])
+                b.push_byte(a.pickup_kind[i])
+                b.push_byte(a.prev_swap[i])
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Serialises one entity's own components: the unit a per-entity digest covers.
+pub fn serialise_entity(a: Arena, i: u64, mut b: std.bytes.Bytes) {
+    if !ichor.ecs.Slots.alive_at(a.slots, i) { return }
+    push_entity_record(a, i, mut b)
+}
+
+pub fn live_slots(a: Arena) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < a.kind.len() {
+        if ichor.ecs.Slots.alive_at(a.slots, i) { out.push(i.to_u32()) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn slot_gen(a: Arena, i: u64) -> u32 {
+    ichor.ecs.Slots.gen_at(a.slots, i)
+}
+
+/// One entity's presentation-relevant fields in a plain value: the renderer never touches
+/// the columns directly, so presentation cannot accidentally write to simulation state.
+@derive(Copy)
+pub struct EntityView {
+    kind: u8
+    team: u8
+    hp: i32
+    shield: i32
+    weapon: u8
+    ammo: i32
+    cooldown: i32
+    px: i32
+    py: i32
+    vx: i32
+    vy: i32
+    aimx: i32
+    aimy: i32
+    dash_t: i32
+    ttl: i32
+    pickup_kind: u8
+    respawn: i32
+}
+
+pub fn view(a: Arena, i: u64) -> EntityView {
+    EntityView {
+        kind: a.kind[i]
+        team: a.team[i]
+        hp: a.hp[i]
+        shield: a.shield[i]
+        weapon: a.weapon[i]
+        ammo: a.ammo[i]
+        cooldown: a.cooldown[i]
+        px: a.px[i]
+        py: a.py[i]
+        vx: a.vx[i]
+        vy: a.vy[i]
+        aimx: a.aimx[i]
+        aimy: a.aimy[i]
+        dash_t: a.dash_t[i]
+        ttl: a.ttl[i]
+        pickup_kind: a.pickup_kind[i]
+        respawn: a.respawn[i]
+    }
+}

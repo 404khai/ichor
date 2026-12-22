@@ -1,0 +1,77 @@
+namespace ichor.replay_tests
+
+test "replay round trip verifies" {
+    let seed: u64 = 99u64
+    let tape = ichor.input.scripted(seed, 900u64)
+    let (o, log) = ichor.sim.run_checked(seed, tape, 900u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    assert bytes.len() > 900u64 * 4u64
+    let (div, ticks) = ichor.replay.verify(bytes.view_of())?
+    assert !ichor.replay.Divergence.found(div)
+    assert ticks == 900u64
+    assert ichor.sim.Outcome.final_hex(o).len() == 64u64
+}
+
+test "a seeded replay re-verifies in a second run" {
+    let seed: u64 = 5u64
+    let tape = ichor.input.scripted(seed, 400u64)
+    let (_o1, log1) = ichor.sim.run_checked(seed, tape, 400u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log1)
+    let (div, _t) = ichor.replay.verify(bytes.view_of())?
+    assert !ichor.replay.Divergence.found(div)
+}
+
+test "a tampered tape diverges, and names the tick and component" {
+    let seed: u64 = 31u64
+    let tape = ichor.input.scripted(seed, 600u64)
+    let (_o, log) = ichor.sim.run_checked(seed, tape, 600u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    // Flip the fire/aim bits of one tick inside the tape, then re-seal the trailer so the
+    // file is internally consistent: only the simulation can notice now.
+    let tape_off: u64 = ichor.replay.HEADER_BYTES
+    // Overwrite 32 consecutive inputs with "hold north, keep firing": a real behavioural
+    // change for any live tick in that window.
+    let k: u64 = 0u64
+    while k < 200u64 {
+        let at: u64 = tape_off + (40u64 + k) * 4u64
+        let span: [u8] = bytes.items.slice_mut(at, at + 4u64)
+        span[0] = 0x01u8
+        span[1] = 0x00u8
+        span[2] = 0x10u8
+        span[3] = 0x00u8
+        k += 1u64
+    }
+    ichor.replay.reseal(mut bytes)
+    let (div, ticks) = ichor.replay.verify(bytes.view_of())?
+    assert ticks == 600u64
+    assert ichor.replay.Divergence.found(div)
+    assert ichor.replay.Divergence.tick_of(div) >= 40u64
+    assert ichor.replay.Divergence.component_name(div) != "none"
+    let text: str = ichor.replay.Divergence.describe(div)
+    assert text.contains("diverged at tick")
+}
+
+test "a corrupted file fails its checksum instead of simulating" {
+    let seed: u64 = 12u64
+    let tape = ichor.input.scripted(seed, 64u64)
+    let (_o, log) = ichor.sim.run_checked(seed, tape, 64u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    let one: [u8] = bytes.items.slice_mut(ichor.replay.HEADER_BYTES, ichor.replay.HEADER_BYTES + 1u64)
+    one[0] = 0x7fu8
+    let caught: bool = try {
+        let _ = ichor.replay.verify(bytes.view_of())?
+        false
+    } catch {
+        ichor.replay.Bad { .. } => true,
+    }
+    assert caught
+}
+
+test "header fields are readable" {
+    let seed: u64 = 4242u64
+    let tape = ichor.input.scripted(seed, 32u64)
+    let (_o, log) = ichor.sim.run_checked(seed, tape, 32u64)
+    let bytes: Vec<u8> = ichor.replay.encode(seed, tape, log)
+    assert ichor.replay.seed_of(bytes.view_of())? == 4242u64
+    assert ichor.replay.tick_count_of(bytes.view_of())? == 32u64
+}

@@ -1,0 +1,8 @@
+# Blood store + build cache
+.blood/
+target/
+*.wasm
+# Generated bundle (tools/build.sh recreates it)
+dist/
+# Local debris
+*.ppm

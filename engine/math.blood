@@ -1,0 +1,105 @@
+/// Fixed-point scalar helpers for the deterministic simulation.
+///
+/// Determinism contract: the sim uses only integer arithmetic (`+ - * /` on `i32`/`i64`,
+/// integer `%`, shifts) plus [[isqrt]], which is exact integer Newton iteration. No `f32`
+/// or `f64` value ever enters simulation state, so no platform libm, FMA contraction or
+/// x87-versus-SSE difference can change a result. Presentation code ([[ichor.render]]) is
+/// free to use floats; it never writes back into the sim.
+namespace ichor.math
+
+/// Simulation sub-units per arena cell. One cell is 1024 sub-units on each axis.
+pub const SUB: i32 = 1024
+
+/// Angle buckets per full turn used by the input tape (256 buckets = 1.40625 degrees).
+pub const ANGLE_BUCKETS: u16 = 256u16
+
+/// Q16 cosine table for `t` in `0..=64`: `cos(t * 90 / 64 degrees) * 65536`.
+pub const COS_Q16: [i32; 65] = [
+    65536, 65516, 65457, 65358, 65220, 65043, 64827, 64571, 64277, 63944, 63572, 63162, 62714,
+    62228, 61705, 61145, 60547, 59914, 59244, 58538, 57798, 57022, 56212, 55368, 54491, 53581,
+    52639, 51665, 50660, 49624, 48559, 47464, 46341, 45190, 44011, 42806, 41576, 40320, 39040,
+    37736, 36410, 35062, 33692, 32303, 30893, 29466, 28020, 26558, 25080, 23586, 22078, 20557,
+    19024, 17479, 15924, 14359, 12785, 11204, 9616, 8022, 6424, 4821, 3216, 1608, 0,
+]
+
+pub fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn clamp64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn abs(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn abs64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+pub fn max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn min64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+pub fn max64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+pub fn sign(x: i32) -> i32 {
+    if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+}
+
+/// Squared distance in sub-units squared. Exact in `i64` for any arena-scale coordinate.
+pub fn dist2(dx: i32, dy: i32) -> i64 {
+    let x: i64 = dx.to_i64()
+    let y: i64 = dy.to_i64()
+    x * x + y * y
+}
+
+/// Floor integer square root: exact integer Newton iteration, no float rounding.
+pub fn isqrt(n: u64) -> u64 {
+    if n < 2u64 { return n }
+    loop (x: u64 = n) {
+        let y: u64 = (x + n / x) / 2u64
+        if y >= x { break x }
+        continue(y)
+    }
+}
+
+/// Integer distance in sub-units (floor of the Euclidean norm).
+pub fn dist(dx: i32, dy: i32) -> i64 {
+    isqrt(dist2(dx, dy).to_u64()).to_i64()
+}
+
+/// Unit direction for an angle bucket, as Q16 `(cos, sin)` on `[-65536, 65536]`.
+pub fn dir_q16(bucket: u16) -> (i32, i32) {
+    let b: u16 = bucket % ANGLE_BUCKETS
+    let quad: u16 = b / 64u16
+    let t: u16 = b % 64u16
+    let c: i32 = COS_Q16[t.to_u64()]
+    let s: i32 = COS_Q16[64u16.to_u64() - t.to_u64()]
+    match quad {
+        0u16 => (c, s),
+        1u16 => (-s, c),
+        2u16 => (-c, -s),
+        _ => (s, -c),
+    }
+}
+
+/// Q16 unit direction as a float pair, for presentation only (`0..1` turns to `(x, y)`).
+pub fn q16_to_f32(q: i32) -> f32 {
+    q.to_f32() / 65536.0
+}

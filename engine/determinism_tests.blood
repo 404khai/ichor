@@ -1,0 +1,41 @@
+namespace ichor.det_tests
+
+/// The project invariant, in one test: same seed + same tape => same hash chain.
+test "10k ticks twice from the same tape agree" {
+    let seed: u64 = 0x1c4a_7b3d_9e2f_0011u64
+    let tape = ichor.input.scripted(seed, 10000u64)
+    let a = ichor.sim.run(seed, tape, 10000u64)
+    let b = ichor.sim.run(seed, tape, 10000u64)
+    assert ichor.sim.Outcome.chain_hex(a) == ichor.sim.Outcome.chain_hex(b)
+    assert ichor.sim.Outcome.final_hex(a) == ichor.sim.Outcome.final_hex(b)
+}
+
+/// Two different seeds must diverge: the hash is not a constant.
+test "different seeds diverge" {
+    let t1 = ichor.input.scripted(1u64, 600u64)
+    let t2 = ichor.input.scripted(2u64, 600u64)
+    let a = ichor.sim.run(1u64, t1, 600u64)
+    let b = ichor.sim.run(2u64, t2, 600u64)
+    assert ichor.sim.Outcome.final_hex(a) != ichor.sim.Outcome.final_hex(b)
+}
+
+/// The sim actually plays: bots shoot, land hits and score over a scripted run.
+test "the match is alive" {
+    let seed: u64 = 7u64
+    let tape = ichor.input.scripted(seed, 1800u64)
+    let o = ichor.sim.run(seed, tape, 1800u64)
+    assert ichor.sim.Outcome.tick(o) == 1800u64
+    assert o.shots > 40u32
+    assert o.hits > 20u32
+}
+
+/// The regression net: any change to tick behaviour, RNG use, spawn order or collision
+/// rules moves this hash. When it moves on purpose, update the constant in the same commit
+/// and say what changed. When it moves by accident, this test is the alarm.
+test "golden: 10k-tick behaviour is frozen" {
+    let seed: u64 = 0x1c4a_7b3d_9e2f_0011u64
+    let tape = ichor.input.scripted(seed, 10000u64)
+    let o = ichor.sim.run(seed, tape, 10000u64)
+    assert ichor.sim.Outcome.final_hex(o) == "1066ec46a55abcddf3f25ec6a000558ad25ceaf744ee1aa9380392f2720f4ad9"
+    let _ = o
+}
